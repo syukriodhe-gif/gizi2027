@@ -1238,7 +1238,7 @@ export default function App() {
   useEffect(() => {
     const onLocalStorageFull = () => {
       if (!userUidRef.current || isDemoUserRef.current) return;
-      setCloudStatusMessage("Penyimpanan lokal penuh · Otomatis beralih ke Supabase / GitHub...");
+      setCloudStatusMessage("Penyimpanan lokal penuh · Otomatis beralih ke Neon Console & Supabase...");
       void flushPendingWorkspaceWritesRef.current?.({
         isLocalStorageFull: true,
       });
@@ -3315,14 +3315,19 @@ export default function App() {
             ).then((res) => {
               if (res.ok) {
                 setServerBackupUpdatedAtMs(res.updatedAtMs || snap.updatedAtMs || Date.now());
-                for (const p of allPartitions) {
-                  const ser = serializedAllPartById[p.partitionId];
-                  if (ser !== undefined) {
-                    syncedServerPartitionBaselineRef.current[p.partitionId] = ser;
+                const neonAllGood = !res.neonServerConfigured || Boolean(res.neonMirrorOk);
+                const supabaseAllGood =
+                  !res.supabaseServerConfigured || Boolean(res.supabaseMirrorOk);
+                if (neonAllGood && supabaseAllGood) {
+                  for (const p of allPartitions) {
+                    const ser = serializedAllPartById[p.partitionId];
+                    if (ser !== undefined) {
+                      syncedServerPartitionBaselineRef.current[p.partitionId] = ser;
+                    }
                   }
-                }
-                for (const delId of deletedPartitionIds) {
-                  delete syncedServerPartitionBaselineRef.current[delId];
+                  for (const delId of deletedPartitionIds) {
+                    delete syncedServerPartitionBaselineRef.current[delId];
+                  }
                 }
                 if (res.provider) {
                   setBackupDbStatus((prev) => ({
@@ -4848,6 +4853,7 @@ export default function App() {
         if (pendingDirtyKeysRef.current.size > 0) {
           void flushPendingWorkspaceWrites();
         } else {
+          void refreshBackupDbPublicStatus();
           void checkRemoteSyncOnResume();
         }
       });
@@ -5216,29 +5222,55 @@ export default function App() {
       });
       const json = (await res.json().catch(() => null)) as {
         ok?: boolean;
+        neonServerConfigured?: boolean;
+        neonOk?: boolean;
         syncedCount?: number;
         projectedRows?: number;
+        supabaseServerConfigured?: boolean;
+        supabaseMirrorOk?: boolean;
+        supabaseMirrorCount?: number;
+        supabaseMirrorError?: string | null;
         error?: string;
       } | null;
       if (res.ok && json?.ok) {
+        const nowIso = new Date().toISOString();
         setBackupDbStatus((prev) => ({
           ...prev,
-          neonServerConfigured: true,
-          lastNeonMirrorOk: true,
-          lastNeonMirrorAtIso: new Date().toISOString(),
+          ...(json.neonServerConfigured !== undefined
+            ? { neonServerConfigured: Boolean(json.neonServerConfigured) }
+            : {}),
+          ...(json.neonOk
+            ? { lastNeonMirrorOk: true, lastNeonMirrorAtIso: nowIso }
+            : json.neonServerConfigured
+              ? { lastNeonMirrorOk: false }
+              : {}),
         }));
+        if (json.supabaseServerConfigured !== undefined) {
+          setServerSupabaseFailoverStatus({
+            configured: Boolean(json.supabaseServerConfigured),
+            ...(json.supabaseServerConfigured
+              ? {
+                  lastOk: Boolean(json.supabaseMirrorOk),
+                  lastAtIso: json.supabaseMirrorOk ? nowIso : undefined,
+                  lastError: json.supabaseMirrorError || null,
+                }
+              : {}),
+          });
+        }
         return {
           ok: true,
-          syncedCount: json.syncedCount || 0,
+          syncedCount: json.syncedCount || json.supabaseMirrorCount || 0,
           projectedRows: json.projectedRows || 0,
+          neonOk: Boolean(json.neonOk),
+          supabaseOk: Boolean(json.supabaseMirrorOk),
         };
       }
       return {
         ok: false,
-        error: json?.error || "Gagal menyinkronkan data ke Neon PostgreSQL.",
+        error: json?.error || "Gagal menyinkronkan data ke Neon PostgreSQL & Supabase.",
       };
     } catch {
-      return { ok: false, error: "Koneksi ke server gagal saat sinkron ke Neon." };
+      return { ok: false, error: "Koneksi ke server gagal saat sinkronisasi database." };
     }
   }, [
     user?.uid,
@@ -5249,7 +5281,7 @@ export default function App() {
     userProfile?.namaSPPG,
   ]);
 
-  // Automatic one-time initial mirror of already-filled workspace data to Neon & Supabase after hydration
+  // Automatic one-time initial dual-mirror of ALL workspace panels to Neon & Supabase after hydration
   useEffect(() => {
     if (!user?.uid || isDemoUser || loadedCloudUid !== user.uid) return;
     if (autoInitialMirrorUidRef.current === user.uid) return;
@@ -5257,40 +5289,44 @@ export default function App() {
 
     autoInitialMirrorUidRef.current = user.uid;
     const timer = window.setTimeout(() => {
-      if (supabaseSyncState.serverFailoverConfigured) {
-        void getActiveFirebaseIdToken(false)
-          .then((tok) => {
-            if (!tok) return;
-            const snap = buildCurrentWorkspaceSnapshot();
-            const allParts = extractWorkspacePartitions(snap);
-            return sendServerBackupWithFailoverDetail(
-              "/api/backup/user",
-              {
-                uid: user.uid,
-                email: user.email || "",
-                namaLengkap: userProfile?.namaLengkap || profileRef.current.namaKepala || "",
-                namaSPPG: profileRef.current.namaLembaga || userProfile?.namaSPPG || "",
-                updatedAtMs: snap.updatedAtMs || Date.now(),
-                schemaVersion: WORKSPACE_SCHEMA_VERSION,
-                partitionedMode: true,
-                partitions: allParts,
-                expectedPartitionIds: allParts.map((p) => p.partitionId),
-              },
-              tok,
-              { timeoutMs: 10000 }
-            ).then((res) => {
-              if (res.ok) void refreshBackupDbPublicStatus();
-            });
-          })
-          .catch(() => {});
-      } else if (backupDbStatus.neonServerConfigured) {
-        void handleSyncAllToNeon().then((res) => {
-          if (res.ok && (res.syncedCount || 0) > 0) {
-            void refreshBackupDbPublicStatus();
-          }
-        });
-      }
-    }, 1500);
+      void getActiveFirebaseIdToken(false)
+        .then((tok) => {
+          if (!tok) return;
+          const snap = buildCurrentWorkspaceSnapshot();
+          const allParts = extractWorkspacePartitions(snap);
+          return sendServerBackupWithFailoverDetail(
+            "/api/backup/user",
+            {
+              uid: user.uid,
+              email: user.email || "",
+              namaLengkap: userProfile?.namaLengkap || profileRef.current.namaKepala || "",
+              namaSPPG: profileRef.current.namaLembaga || userProfile?.namaSPPG || "",
+              updatedAtMs: snap.updatedAtMs || Date.now(),
+              schemaVersion: WORKSPACE_SCHEMA_VERSION,
+              partitionedMode: true,
+              forceFullMirror: true,
+              partitions: allParts,
+              expectedPartitionIds: allParts.map((p) => p.partitionId),
+            },
+            tok,
+            { timeoutMs: 12000 }
+          ).then((res) => {
+            if (res.ok) {
+              const neonAllGood = !res.neonServerConfigured || Boolean(res.neonMirrorOk);
+              const sbAllGood = !res.supabaseServerConfigured || Boolean(res.supabaseMirrorOk);
+              if (neonAllGood && sbAllGood) {
+                for (const p of allParts) {
+                  try {
+                    syncedServerPartitionBaselineRef.current[p.partitionId] = JSON.stringify(p.data);
+                  } catch {}
+                }
+              }
+              void refreshBackupDbPublicStatus();
+            }
+          });
+        })
+        .catch(() => {});
+    }, 1200);
     return () => window.clearTimeout(timer);
   }, [
     user?.uid,

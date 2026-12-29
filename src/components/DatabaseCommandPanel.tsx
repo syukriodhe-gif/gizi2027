@@ -108,6 +108,8 @@ export interface DatabaseCommandPanelProps {
     ok: boolean;
     syncedCount?: number;
     projectedRows?: number;
+    neonOk?: boolean;
+    supabaseOk?: boolean;
     error?: string;
   }>;
   onToast?: (type: "success" | "error" | "info", text: string) => void;

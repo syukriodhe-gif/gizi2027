@@ -64,6 +64,8 @@ interface NeonSetupCardProps {
     ok: boolean;
     syncedCount?: number;
     projectedRows?: number;
+    neonOk?: boolean;
+    supabaseOk?: boolean;
     error?: string;
   }>;
 }
@@ -171,11 +173,15 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
       if (res.ok) {
         const rowsNote =
           typeof res.projectedRows === "number" && res.projectedRows > 0
-            ? ` · ${res.projectedRows} baris panel dipetakan ke tabel relasional`
+            ? ` · ${res.projectedRows} baris panel dipetakan`
             : "";
+        const targets: string[] = [];
+        if (res.neonOk) targets.push("Neon Console");
+        if (res.supabaseOk) targets.push("Supabase");
+        const targetText = targets.length > 0 ? targets.join(" & ") : "Neon Console";
         setFeedback({
           tone: "success",
-          text: `Sinkronisasi Neon berhasil (${res.syncedCount || 0} partisi${rowsNote}).`,
+          text: `Sinkronisasi selaras ke ${targetText} berhasil (${res.syncedCount || 0} partisi${rowsNote}).`,
         });
         await checkStatus();
       } else {
@@ -183,7 +189,7 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           tone: "error",
           text:
             res.error ||
-            "Sinkronisasi gagal. Pastikan DATABASE_URL sudah terpasang di Secrets server.",
+            "Sinkronisasi gagal. Pastikan DATABASE_URL / SUPABASE_SERVICE_ROLE_KEY terpasang di Secrets server.",
         });
       }
     } catch {
@@ -223,7 +229,10 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           setShowResetModal(false);
           return;
         }
-        serverMsg = `${json.clearedTables || 0} tabel Neon dikosongkan. `;
+        const parts: string[] = [];
+        if ((json.clearedTables || 0) > 0) parts.push(`${json.clearedTables} tabel Neon`);
+        if (json.supabaseResetOk) parts.push("data Supabase");
+        serverMsg = parts.length > 0 ? `${parts.join(" & ")} dikosongkan. ` : "";
       }
 
       try {
@@ -423,7 +432,7 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
             ) : (
               <CloudUpload className="h-3.5 w-3.5" />
             )}
-            <span>Sinkronkan Semua Data ke Neon</span>
+            <span>Sinkronkan Semua Panel (Neon & Supabase)</span>
           </button>
         )}
 

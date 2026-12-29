@@ -1181,6 +1181,10 @@ const SERVER_SB_MAX_CHUNKS = 48;
 const SERVER_SB_PARTITION_PREFIX = "part__";
 const SERVER_SB_CHUNK_SUFFIX = "__chunk_";
 const serverSupabaseKnownChunks = new Map<string, number>();
+// Per-user catch-up flags: if either DB fails or hasn't received a full snapshot yet,
+// the next automatic write sends ALL partitions to that DB until both are aligned.
+const serverUserNeonFullSynced = new Map<string, boolean>();
+const serverUserSupabaseFullSynced = new Map<string, boolean>();
 
 const resolveSupabaseServerConfig = (): { url: string; serviceRoleKey: string } | null => {
   const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
@@ -1447,6 +1451,251 @@ async function pushPartitionsToSupabaseServer(
     lastSupabaseMirrorOk = false;
     lastSupabaseMirrorError = clampField(msg, 220);
     return { ok: false, syncedCount: 0, error: lastSupabaseMirrorError };
+  }
+}
+
+async function pullPartitionsFromSupabaseServer(
+  targetUserId: string,
+  options?: { timeoutMs?: number }
+): Promise<{
+  ok: boolean;
+  partitions: StoragePartitionRecord[];
+  updatedAtMs: number;
+  error?: string;
+}> {
+  const cfg = resolveSupabaseServerConfig();
+  if (!cfg) {
+    return { ok: false, partitions: [], updatedAtMs: 0, error: "SUPABASE_SERVICE_ROLE_KEY belum diatur." };
+  }
+  if (!targetUserId || !/^[a-zA-Z0-9_.:@-]{1,140}$/.test(targetUserId)) {
+    return { ok: false, partitions: [], updatedAtMs: 0, error: "UID target tidak valid." };
+  }
+  const timeoutMs = options?.timeoutMs ?? 6000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const url = new URL(`${cfg.url}/rest/v1/user_states`);
+    url.searchParams.set("select", "state_key,data,updated_at");
+    url.searchParams.set("user_id", `eq.${targetUserId}`);
+    url.searchParams.set("limit", "400");
+    const resp = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        apikey: cfg.serviceRoleKey,
+        Authorization: `Bearer ${cfg.serviceRoleKey}`,
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return { ok: false, partitions: [], updatedAtMs: 0, error: `HTTP ${resp.status}` };
+    }
+    const rows = (await resp.json().catch(() => [])) as Array<{
+      state_key?: string;
+      data?: string;
+      updated_at?: string;
+    }>;
+    const rawMap = new Map<string, string>();
+    let maxUpdatedAtMs = 0;
+    for (const r of rows) {
+      if (!r || typeof r.state_key !== "string" || typeof r.data !== "string") continue;
+      rawMap.set(r.state_key, r.data);
+      const ts = r.updated_at ? Date.parse(r.updated_at) : 0;
+      if (Number.isFinite(ts) && ts > maxUpdatedAtMs) maxUpdatedAtMs = ts;
+    }
+
+    const partitions: StoragePartitionRecord[] = [];
+    for (const [stateKey, dataStr] of rawMap.entries()) {
+      if (!stateKey.startsWith(SERVER_SB_PARTITION_PREFIX)) continue;
+      if (stateKey.includes(SERVER_SB_CHUNK_SUFFIX)) continue;
+      try {
+        let parsed = JSON.parse(dataStr);
+        if (parsed && parsed.__chunked === true && Number(parsed.chunks) > 0) {
+          const count = Math.min(SERVER_SB_MAX_CHUNKS, Math.floor(Number(parsed.chunks)));
+          let joined = "";
+          let complete = true;
+          for (let i = 0; i < count; i++) {
+            const chunk = rawMap.get(`${stateKey}${SERVER_SB_CHUNK_SUFFIX}${i}`);
+            if (typeof chunk !== "string") {
+              complete = false;
+              break;
+            }
+            joined += chunk;
+          }
+          if (!complete) continue;
+          parsed = JSON.parse(joined);
+        }
+        const pid = String(parsed?.partitionId || stateKey.slice(SERVER_SB_PARTITION_PREFIX.length)).trim();
+        const panel = String(parsed?.panel || "").trim() as StoragePanelId;
+        if (!pid || !VALID_STORAGE_PANELS.has(panel)) continue;
+        const kind: StoragePartitionKind =
+          parsed?.kind === "panel_date" || parsed?.kind === "panel_item"
+            ? parsed.kind
+            : "panel_base";
+        partitions.push({
+          partitionId: pid,
+          panel,
+          kind,
+          ...(parsed?.dateKey ? { dateKey: String(parsed.dateKey) } : {}),
+          relativePath: sanitizePartitionRelativePath(
+            parsed?.relativePath,
+            pid,
+            panel,
+            kind,
+            parsed?.dateKey ? String(parsed.dateKey) : undefined
+          ),
+          data: parsed?.data ?? {},
+        });
+      } catch {
+        // Skip malformed partition gracefully
+      }
+    }
+    return { ok: true, partitions, updatedAtMs: maxUpdatedAtMs };
+  } catch (err: any) {
+    return { ok: false, partitions: [], updatedAtMs: 0, error: err?.message || "Gagal membaca Supabase." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function deleteUserStatesFromSupabaseServer(
+  targetUserId: string,
+  resetAllUsers = false
+): Promise<{ ok: boolean; error?: string }> {
+  const cfg = resolveSupabaseServerConfig();
+  if (!cfg) return { ok: false, error: "SUPABASE_SERVICE_ROLE_KEY belum diatur." };
+  if (!resetAllUsers && (!targetUserId || !/^[a-zA-Z0-9_.:@-]{1,140}$/.test(targetUserId))) {
+    return { ok: false, error: "UID target tidak valid." };
+  }
+  const delUrl = new URL(`${cfg.url}/rest/v1/user_states`);
+  if (resetAllUsers) {
+    delUrl.searchParams.set("state_key", "neq.__never_match__");
+  } else {
+    delUrl.searchParams.set("user_id", `eq.${targetUserId}`);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 9000);
+  try {
+    const resp = await fetch(delUrl.toString(), {
+      method: "DELETE",
+      headers: {
+        apikey: cfg.serviceRoleKey,
+        Authorization: `Bearer ${cfg.serviceRoleKey}`,
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return { ok: false, error: `HTTP ${resp.status}` };
+    }
+    if (resetAllUsers) {
+      serverSupabaseKnownChunks.clear();
+      serverUserSupabaseFullSynced.clear();
+    } else {
+      serverUserSupabaseFullSynced.delete(targetUserId);
+      for (const k of Array.from(serverSupabaseKnownChunks.keys())) {
+        if (k.startsWith(`${targetUserId}:`)) serverSupabaseKnownChunks.delete(k);
+      }
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || "Gagal menghapus data Supabase." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const SERVER_SB_COMMENTS_KEY = "panel_comments";
+
+async function pullCommentsFromSupabaseServer(targetUserId: string): Promise<{
+  ok: boolean;
+  comments: Array<{
+    id: string;
+    userId: string;
+    comment: string;
+    authorName: string;
+    authorEmail: string;
+    createdAt: string;
+    createdAtMs: number;
+  }>;
+}> {
+  const cfg = resolveSupabaseServerConfig();
+  if (!cfg || !targetUserId || !/^[a-zA-Z0-9_.:@-]{1,140}$/.test(targetUserId)) {
+    return { ok: false, comments: [] };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 4500);
+  try {
+    const url = new URL(`${cfg.url}/rest/v1/user_states`);
+    url.searchParams.set("select", "data");
+    url.searchParams.set("user_id", `eq.${targetUserId}`);
+    url.searchParams.set("state_key", `eq.${SERVER_SB_COMMENTS_KEY}`);
+    url.searchParams.set("limit", "1");
+    const resp = await fetch(url.toString(), {
+      method: "GET",
+      headers: {
+        apikey: cfg.serviceRoleKey,
+        Authorization: `Bearer ${cfg.serviceRoleKey}`,
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) return { ok: false, comments: [] };
+    const rows = (await resp.json().catch(() => [])) as Array<{ data?: string }>;
+    const raw = rows[0]?.data;
+    if (!raw) return { ok: true, comments: [] };
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed?.comments) ? parsed.comments : [];
+    return { ok: true, comments: list.slice(0, 50) };
+  } catch {
+    return { ok: false, comments: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function saveCommentsToSupabaseServer(
+  targetUserId: string,
+  comments: Array<{
+    id: string;
+    userId: string;
+    comment: string;
+    authorName: string;
+    authorEmail: string;
+    createdAt: string;
+    createdAtMs: number;
+  }>
+): Promise<boolean> {
+  const cfg = resolveSupabaseServerConfig();
+  if (!cfg || !targetUserId || !/^[a-zA-Z0-9_.:@-]{1,140}$/.test(targetUserId)) {
+    return false;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  try {
+    const nowIso = new Date().toISOString();
+    const resp = await fetch(`${cfg.url}/rest/v1/user_states?on_conflict=user_id,state_key`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: cfg.serviceRoleKey,
+        Authorization: `Bearer ${cfg.serviceRoleKey}`,
+        Prefer: "resolution=merge-duplicates,return=minimal",
+      },
+      body: JSON.stringify([
+        {
+          user_id: targetUserId,
+          state_key: SERVER_SB_COMMENTS_KEY,
+          data: JSON.stringify({ comments: comments.slice(0, 50), updatedAt: nowIso }),
+          tx_id: `cmt_${Date.now()}`,
+          writer_id: "server_auto_sync",
+          updated_at: nowIso,
+        },
+      ]),
+      signal: controller.signal,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 const githubFileShaCache = new Map<string, string>();
@@ -5445,20 +5694,25 @@ async function startServer() {
       await hydrateBackupDbConfigFromFirestore(verified.idToken);
 
       // Automatic Primary Cloud Mirror: Neon PostgreSQL + Supabase (run in parallel)
+      // If either database missed a previous sync, send ALL partitions to catch it up automatically.
       const sbServerReady = isSupabaseServerConfigured();
       const neonServerReady = isNeonConfigured();
       const mirrorParts = Array.from(partitionSyncRes.partMap.values());
       const mirrorDeletes = Array.from(partitionSyncRes.deletedPartitions || [])
         .map((d) => (typeof d === "string" ? d : d?.partitionId || ""))
         .filter(Boolean);
+      const neonNeedsFullCatchup =
+        Boolean(body.forceFullMirror) || !serverUserNeonFullSynced.get(requestedUid);
+      const neonPartsToSend = neonNeedsFullCatchup
+        ? mirrorParts
+        : partitionSyncRes.changedPartitions.length > 0
+          ? partitionSyncRes.changedPartitions
+          : mirrorParts;
 
       const neonMirrorTask = neonServerReady
         ? syncPartitionsToNeon(
             requestedUid,
-            (partitionSyncRes.changedPartitions.length > 0
-              ? partitionSyncRes.changedPartitions
-              : mirrorParts
-            )
+            neonPartsToSend
               .slice(0, 200)
               .map((p) => ({
                 partitionId: p.partitionId,
@@ -5503,6 +5757,13 @@ async function startServer() {
         neonMirrorTask,
         supabaseMirrorTask,
       ]);
+
+      if (neonServerReady) {
+        serverUserNeonFullSynced.set(requestedUid, Boolean(neonMirrorRes.ok));
+      }
+      if (sbServerReady) {
+        serverUserSupabaseFullSynced.set(requestedUid, Boolean(supabaseMirrorRes.ok));
+      }
 
       // Storage backends are strictly Neon PostgreSQL and Supabase (GitHub failover disabled)
       const githubReady = false;
@@ -5608,26 +5869,99 @@ async function startServer() {
 
       await hydrateBackupDbConfigFromFirestore(verified.idToken);
 
-      if (isExternalBackupConfigured(backupDbConfig) || isGithubEnvBackupReady(backupDbConfig)) {
-        const externalBackup = await fetchBackupFromExternalDb(requestedUid, targetEmail, {
-          allowGithubAutoRead: true,
-        }).catch(() => null);
-        if (
-          externalBackup &&
-          (!found || Number(externalBackup.updatedAtMs || 0) > Number(found.updatedAtMs || 0))
-        ) {
-          found = externalBackup;
-          userWorkspaceBackups.set(requestedUid, externalBackup);
+      // Harmonized auto-pull across Neon Console & Supabase so cold starts / new devices always hydrate latest data
+      const neonReady = isNeonConfigured();
+      const sbReady = isSupabaseServerConfigured();
+      const [neonPull, sbPull] = await Promise.all([
+        neonReady
+          ? Promise.race([
+              loadWorkspaceFromNeon(requestedUid).catch(() => null),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+            ])
+          : Promise.resolve(null),
+        sbReady
+          ? Promise.race([
+              pullPartitionsFromSupabaseServer(requestedUid, { timeoutMs: 4500 }).catch(() => null),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+            ])
+          : Promise.resolve(null),
+      ]);
+
+      const considerPartitionSnapshot = (
+        parts: StoragePartitionRecord[],
+        sourceUpdatedAtMs: number
+      ) => {
+        if (!Array.isArray(parts) || parts.length === 0) return;
+        const reassembled = reassembleWorkspaceFromPartitions(parts);
+        const ws: Record<string, any> = {
+          ...reassembled,
+          uid: requestedUid,
+          email: targetEmail || found?.email || "",
+          schemaVersion: Number(reassembled?.schemaVersion || 3),
+          updatedAtMs: sourceUpdatedAtMs || Date.now(),
+        };
+        if (!found || sourceUpdatedAtMs > Number(found.updatedAtMs || 0)) {
+          found = {
+            uid: requestedUid,
+            email: targetEmail || found?.email || "",
+            namaLengkap: found?.namaLengkap || "",
+            namaSPPG: found?.namaSPPG || ws.profile?.namaLembaga || "",
+            updatedAtMs: sourceUpdatedAtMs || Date.now(),
+            updatedAtIso: new Date(sourceUpdatedAtMs || Date.now()).toISOString(),
+            workspace: ws,
+          };
+          userWorkspaceBackups.set(requestedUid, found);
+          syncUserPartitionIndex(requestedUid, parts, { replaceAll: true });
           schedulePersistUserBackups();
         }
+      };
+
+      if (neonPull?.ok && neonPull.partitions.length > 0) {
+        let neonMaxMs = 0;
+        const neonParts: StoragePartitionRecord[] = [];
+        for (const p of neonPull.partitions) {
+          const ts = Date.parse(p.updatedAt || "");
+          if (Number.isFinite(ts) && ts > neonMaxMs) neonMaxMs = ts;
+          const panel = String(p.panel || "") as StoragePanelId;
+          if (!VALID_STORAGE_PANELS.has(panel)) continue;
+          const kind: StoragePartitionKind =
+            p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base";
+          let parsedData: any = {};
+          try {
+            parsedData = typeof p.data === "string" ? JSON.parse(p.data) : p.data;
+          } catch {
+            continue;
+          }
+          neonParts.push({
+            partitionId: p.partitionId,
+            panel,
+            kind,
+            ...(p.dateKey ? { dateKey: p.dateKey } : {}),
+            relativePath: sanitizePartitionRelativePath(
+              undefined,
+              p.partitionId,
+              panel,
+              kind,
+              p.dateKey || undefined
+            ),
+            data: parsedData,
+          });
+        }
+        considerPartitionSnapshot(neonParts, neonMaxMs);
+      }
+
+      if (sbPull?.ok && sbPull.partitions.length > 0) {
+        considerPartitionSnapshot(sbPull.partitions, sbPull.updatedAtMs);
       }
 
       res.json({
         ok: true,
         backup: found,
         provider: backupDbConfig.provider,
-        externalConfigured: isExternalBackupConfigured(backupDbConfig),
-        githubServerConfigured: isGithubEnvBackupReady(backupDbConfig),
+        externalConfigured: false,
+        githubServerConfigured: false,
+        neonServerConfigured: neonReady,
+        supabaseServerConfigured: sbReady,
       });
     } catch (err: any) {
       console.error("[BackupRelay GET Error]:", err);
@@ -6829,20 +7163,61 @@ async function startServer() {
       res.status(400).json({ ok: false, error: "Daftar partisi kosong." });
       return;
     }
-    const result = await syncPartitionsToNeon(
-      authUser.uid,
-      rawPartitions.slice(0, 200),
-      {
-        email: authUser.email,
-        displayName:
-          typeof req.body?.displayName === "string" ? req.body.displayName : "",
-        namaSPPG:
-          typeof req.body?.namaSPPG === "string" ? req.body.namaSPPG : "",
-        role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
-        deletedPartitionIds,
-      }
-    );
-    res.status(result.ok ? 200 : 400).json(result);
+    const neonReady = isNeonConfigured();
+    const sbReady = isSupabaseServerConfigured();
+    const normalizedForSb = rawPartitions.slice(0, 200).map((p: any) => ({
+      partitionId: String(p?.partitionId || ""),
+      panel: String(p?.panel || "sppg"),
+      kind: String(p?.kind || "panel_base"),
+      dateKey: p?.dateKey ? String(p.dateKey) : undefined,
+      data: p?.data ?? {},
+    }));
+
+    const [result, sbRes] = await Promise.all([
+      neonReady
+        ? syncPartitionsToNeon(authUser.uid, rawPartitions.slice(0, 200), {
+            email: authUser.email,
+            displayName:
+              typeof req.body?.displayName === "string" ? req.body.displayName : "",
+            namaSPPG:
+              typeof req.body?.namaSPPG === "string" ? req.body.namaSPPG : "",
+            role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
+            deletedPartitionIds,
+          })
+        : Promise.resolve({
+            ok: false,
+            syncedCount: 0,
+            projectedRows: 0,
+            error: "DATABASE_URL belum diatur di server.",
+          }),
+      sbReady
+        ? pushPartitionsToSupabaseServer(
+            authUser.uid,
+            normalizedForSb,
+            deletedPartitionIds,
+            { reason: "unified_dual_sync", timeoutMs: 9000 }
+          )
+        : Promise.resolve({
+            ok: false,
+            syncedCount: 0,
+            error: undefined as string | undefined,
+          }),
+    ]);
+
+    if (neonReady) serverUserNeonFullSynced.set(authUser.uid, Boolean(result.ok));
+    if (sbReady) serverUserSupabaseFullSynced.set(authUser.uid, Boolean(sbRes.ok));
+
+    const anyOk = Boolean(result.ok || sbRes.ok);
+    res.status(anyOk ? 200 : 400).json({
+      ...result,
+      ok: anyOk,
+      neonServerConfigured: neonReady,
+      neonOk: Boolean(result.ok),
+      supabaseServerConfigured: sbReady,
+      supabaseMirrorOk: sbReady ? Boolean(sbRes.ok) : false,
+      supabaseMirrorCount: sbReady ? sbRes.syncedCount : 0,
+      supabaseMirrorError: sbReady ? sbRes.error || null : null,
+    });
   });
 
   app.get("/api/neon/load-workspace", async (req, res) => {
@@ -6876,11 +7251,33 @@ async function startServer() {
       });
       return;
     }
-    const result = await resetNeonUserData({
-      userId: authUser.uid,
-      resetAllUsers: wantsAll,
+    const neonReady = isNeonConfigured();
+    const sbReady = isSupabaseServerConfigured();
+    const [result, sbReset] = await Promise.all([
+      neonReady
+        ? resetNeonUserData({
+            userId: authUser.uid,
+            resetAllUsers: wantsAll,
+          })
+        : Promise.resolve({ ok: true, clearedTables: 0, error: undefined }),
+      sbReady
+        ? deleteUserStatesFromSupabaseServer(authUser.uid, wantsAll)
+        : Promise.resolve({ ok: true, error: undefined }),
+    ]);
+    if (wantsAll) {
+      serverUserNeonFullSynced.clear();
+      serverUserSupabaseFullSynced.clear();
+    } else {
+      serverUserNeonFullSynced.delete(authUser.uid);
+      serverUserSupabaseFullSynced.delete(authUser.uid);
+    }
+    const overallOk = Boolean(result.ok || (sbReady && sbReset.ok));
+    res.status(overallOk ? 200 : 400).json({
+      ...result,
+      ok: overallOk,
+      supabaseResetOk: sbReady ? Boolean(sbReset.ok) : false,
+      supabaseConfigured: sbReady,
     });
-    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.get("/api/neon/comments", async (req, res) => {
@@ -6889,8 +7286,25 @@ async function startServer() {
       res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
       return;
     }
-    const result = await listNeonComments(authUser.uid);
-    res.status(result.ok ? 200 : 400).json(result);
+    const [neonRes, sbRes] = await Promise.all([
+      isNeonConfigured()
+        ? listNeonComments(authUser.uid)
+        : Promise.resolve({ ok: false, comments: [] }),
+      isSupabaseServerConfigured()
+        ? pullCommentsFromSupabaseServer(authUser.uid)
+        : Promise.resolve({ ok: false, comments: [] }),
+    ]);
+    const byId = new Map<string, any>();
+    for (const c of neonRes.comments || []) if (c?.id) byId.set(c.id, c);
+    for (const c of sbRes.comments || []) if (c?.id && !byId.has(c.id)) byId.set(c.id, c);
+    const merged = Array.from(byId.values())
+      .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
+      .slice(0, 50);
+    const anyOk = Boolean(neonRes.ok || sbRes.ok);
+    res.status(anyOk ? 200 : 400).json({
+      ok: anyOk,
+      comments: merged,
+    });
   });
 
   app.post("/api/neon/comments", async (req, res) => {
@@ -6899,18 +7313,55 @@ async function startServer() {
       res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
       return;
     }
-    const result = await insertNeonComment({
-      id: typeof req.body?.id === "string" ? req.body.id : undefined,
-      userId: authUser.uid,
-      comment: String(req.body?.comment ?? ""),
-      authorName: typeof req.body?.authorName === "string" ? req.body.authorName : "",
-      authorEmail: authUser.email,
-      role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
-      createdAtMs: Number.isFinite(Number(req.body?.createdAtMs))
-        ? Number(req.body.createdAtMs)
-        : undefined,
+    const commentId =
+      typeof req.body?.id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(req.body.id)
+        ? req.body.id
+        : `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const cleanComment = String(req.body?.comment ?? "").trim().slice(0, 1000);
+    const authorName = typeof req.body?.authorName === "string" ? req.body.authorName.slice(0, 160) : "";
+    const createdAtMs = Number.isFinite(Number(req.body?.createdAtMs))
+      ? Number(req.body.createdAtMs)
+      : Date.now();
+    const neonReady = isNeonConfigured();
+    const sbReady = isSupabaseServerConfigured();
+    const [result, sbSaved] = await Promise.all([
+      neonReady
+        ? insertNeonComment({
+            id: commentId,
+            userId: authUser.uid,
+            comment: cleanComment,
+            authorName,
+            authorEmail: authUser.email,
+            role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
+            createdAtMs,
+          })
+        : Promise.resolve({ ok: false, id: commentId, error: undefined }),
+      sbReady && cleanComment
+        ? (async () => {
+            const cur = await pullCommentsFromSupabaseServer(authUser.uid);
+            const next = [
+              {
+                id: commentId,
+                userId: authUser.uid,
+                comment: cleanComment,
+                authorName,
+                authorEmail: authUser.email || "",
+                createdAt: new Date(createdAtMs).toISOString(),
+                createdAtMs,
+              },
+              ...(cur.comments || []).filter((c) => c?.id !== commentId),
+            ].slice(0, 50);
+            return saveCommentsToSupabaseServer(authUser.uid, next);
+          })()
+        : Promise.resolve(false),
+    ]);
+    const anyOk = Boolean(result.ok || sbSaved);
+    res.status(anyOk ? 200 : 400).json({
+      ok: anyOk,
+      id: result.id || commentId,
+      neonOk: Boolean(result.ok),
+      supabaseOk: Boolean(sbSaved),
     });
-    res.status(result.ok ? 200 : 400).json(result);
   });
 
   app.delete("/api/neon/comments/:id", async (req, res) => {
@@ -6919,11 +7370,30 @@ async function startServer() {
       res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
       return;
     }
-    const result = await deleteNeonComment({
-      userId: authUser.uid,
-      commentId: String(req.params.id || ""),
+    const commentId = String(req.params.id || "");
+    const neonReady = isNeonConfigured();
+    const sbReady = isSupabaseServerConfigured();
+    const [result, sbDeleted] = await Promise.all([
+      neonReady
+        ? deleteNeonComment({
+            userId: authUser.uid,
+            commentId,
+          })
+        : Promise.resolve({ ok: false, error: undefined }),
+      sbReady && /^[a-zA-Z0-9_-]{1,64}$/.test(commentId)
+        ? (async () => {
+            const cur = await pullCommentsFromSupabaseServer(authUser.uid);
+            const next = (cur.comments || []).filter((c) => c?.id !== commentId);
+            return saveCommentsToSupabaseServer(authUser.uid, next);
+          })()
+        : Promise.resolve(false),
+    ]);
+    const anyOk = Boolean(result.ok || sbDeleted);
+    res.status(anyOk ? 200 : 400).json({
+      ok: anyOk,
+      neonOk: Boolean(result.ok),
+      supabaseOk: Boolean(sbDeleted),
     });
-    res.status(result.ok ? 200 : 400).json(result);
   });
 
   // Mount Vite middleware in development or serve static dist in production

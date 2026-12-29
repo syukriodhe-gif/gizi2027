@@ -746,6 +746,7 @@ export default function App() {
     neonServerConfigured?: boolean;
     lastNeonMirrorOk?: boolean | null;
     lastNeonMirrorAtIso?: string | null;
+    lastNeonMirrorError?: string | null;
   }>({
     provider: "server_vault",
     autoFailoverOnQuota: true,
@@ -756,6 +757,7 @@ export default function App() {
     githubServerConfigured: false,
     activeFailoverTarget: null,
   });
+  const prevPlanningDateKeyRef = useRef<string>("");
   const autoInitialMirrorUidRef = useRef<string | null>(null);
   const [openBackupSetupInAdmin, setOpenBackupSetupInAdmin] = useState<boolean>(false);
   const [showSaveGuideModal, setShowSaveGuideModal] = useState<boolean>(false);
@@ -1218,6 +1220,7 @@ export default function App() {
           lastNeonMirrorOk:
             json.lastNeonMirrorOk !== undefined ? json.lastNeonMirrorOk : null,
           lastNeonMirrorAtIso: json.lastNeonMirrorAtIso || null,
+          lastNeonMirrorError: json.lastNeonMirrorError || null,
         });
         setServerSupabaseFailoverStatus({
           configured: Boolean(json.supabaseServerConfigured),
@@ -3358,6 +3361,9 @@ export default function App() {
                           lastNeonMirrorAtIso: res.neonMirrorOk
                             ? new Date(res.updatedAtMs || Date.now()).toISOString()
                             : prev.lastNeonMirrorAtIso,
+                          lastNeonMirrorError: res.neonMirrorOk
+                            ? null
+                            : res.neonMirrorError || prev.lastNeonMirrorError || null,
                         }
                       : {}),
                   }));
@@ -3728,7 +3734,7 @@ export default function App() {
     atomicBatchTimerRef.current = setTimeout(() => {
       atomicBatchTimerRef.current = null;
       void flushPendingWorkspaceWritesRef.current?.();
-    }, 150);
+    }, 100);
     return null;
   };
 
@@ -5635,6 +5641,16 @@ export default function App() {
       isAdminUser,
       vaultStats: durableVaultStats,
       supabaseSync: supabaseSyncState,
+      neonSync: {
+        configured: Boolean(backupDbStatus.neonServerConfigured),
+        isSyncing: Boolean(
+          (isManualSyncing || cloudCommitState?.status === "saving") &&
+            backupDbStatus.neonServerConfigured
+        ),
+        lastOk: backupDbStatus.lastNeonMirrorOk ?? null,
+        lastAtIso: backupDbStatus.lastNeonMirrorAtIso ?? null,
+        lastError: backupDbStatus.lastNeonMirrorError ?? null,
+      },
       onSaveNow: handleAtomicSaveNow,
       onOpenSaveGuide: () => setShowSaveGuideModal(true),
       onOpenBackupSetup: isAdminUser
@@ -5653,6 +5669,10 @@ export default function App() {
       isDemoUser,
       isManualSyncing,
       backupDbStatus.provider,
+      backupDbStatus.neonServerConfigured,
+      backupDbStatus.lastNeonMirrorOk,
+      backupDbStatus.lastNeonMirrorAtIso,
+      backupDbStatus.lastNeonMirrorError,
       isAdminUser,
       durableVaultStats,
       supabaseSyncState,
@@ -6588,6 +6608,27 @@ export default function App() {
     centralPlannedDates[Math.max(0, (activePlanningDay || 1) - 1)] ||
     activeCalendarDate ||
     todayIsoTick;
+
+  // Immediate dual-sync flush whenever the user switches planning date or calendar day
+  const resolvedActiveDateKey = activePlanningDateKeyRef.current;
+  useEffect(() => {
+    if (!user?.uid || isDemoUser || loadedCloudUid !== user.uid || !canAutoSyncCloud) {
+      prevPlanningDateKeyRef.current = resolvedActiveDateKey;
+      return;
+    }
+    const prevDateKey = prevPlanningDateKeyRef.current;
+    prevPlanningDateKeyRef.current = resolvedActiveDateKey;
+    if (!prevDateKey || prevDateKey === resolvedActiveDateKey) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+
+    if (atomicBatchTimerRef.current) {
+      clearTimeout(atomicBatchTimerRef.current);
+      atomicBatchTimerRef.current = null;
+    }
+    if (pendingDirtyKeysRef.current.size > 0) {
+      void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
+    }
+  }, [resolvedActiveDateKey, user?.uid, isDemoUser, loadedCloudUid, canAutoSyncCloud]);
 
   const handleToggleDateLock = useCallback(
     async (

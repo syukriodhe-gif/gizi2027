@@ -3,8 +3,8 @@ import { createClient, SupabaseClient, Session, User as SupabaseAuthUser } from 
 const getClientEnv = (): Record<string, string | undefined> =>
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
 
-const DEFAULT_SUPABASE_URL = "https://fpfcovakkldcujntaxmr.supabase.co";
-const DEFAULT_SUPABASE_ANON_KEY = "sb_publishable_EmBcCadURb_yX0XMJT82xg_DUTnW1oY";
+const DEFAULT_SUPABASE_URL = "https://zxrstgpiwkqsajkxdgun.supabase.co";
+const DEFAULT_SUPABASE_PROJECT_REF = "zxrstgpiwkqsajkxdgun";
 
 export const normalizeSupabaseUrl = (rawUrl?: string): string => {
   const cleaned = String(rawUrl || "").trim();
@@ -55,14 +55,16 @@ if (isUnsafeSecretKey) {
 }
 
 export const SUPABASE_ANON_KEY =
-  rawClientKey && !isUnsafeSecretKey ? rawClientKey : DEFAULT_SUPABASE_ANON_KEY;
+  rawClientKey && !isUnsafeSecretKey ? rawClientKey : "";
+
+export const IS_SUPABASE_CLIENT_KEY_CONFIGURED = Boolean(SUPABASE_ANON_KEY);
 
 export const SUPABASE_PROJECT_REF = (() => {
   try {
     const host = new URL(SUPABASE_URL).hostname;
-    return host.split(".")[0] || "fpfcovakkldcujntaxmr";
+    return host.split(".")[0] || DEFAULT_SUPABASE_PROJECT_REF;
   } catch {
-    return "fpfcovakkldcujntaxmr";
+    return DEFAULT_SUPABASE_PROJECT_REF;
   }
 })();
 
@@ -76,7 +78,10 @@ export const SUPABASE_DASHBOARD_PROVIDERS_URL = `https://supabase.com/dashboard/
 
 export const SUPABASE_CALLBACK_URL = `${SUPABASE_URL}/auth/v1/callback`;
 
-export const supabase: SupabaseClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+export const supabase: SupabaseClient = createClient(
+  SUPABASE_URL,
+  SUPABASE_ANON_KEY || "missing-publishable-key",
+  {
   auth: {
     autoRefreshToken: true,
     persistSession: true,

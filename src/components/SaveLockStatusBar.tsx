@@ -44,6 +44,13 @@ export interface WorkspaceSaveSyncProps {
     serverFailoverLastAtIso?: string | null;
     serverFailoverLastError?: string | null;
   } | null;
+  neonSync?: {
+    configured: boolean;
+    isSyncing?: boolean;
+    lastOk?: boolean | null;
+    lastAtIso?: string | null;
+    lastError?: string | null;
+  } | null;
   onSaveNow?: () => Promise<void | boolean> | void;
   onResetSaveQueue?: () => Promise<void> | void;
   onOpenSaveGuide?: () => void;
@@ -264,6 +271,101 @@ export function SaveLockStatusBar({
     );
   };
 
+  const renderNeonBadge = () => {
+    const neon = saveSync?.neonSync;
+    if (isDemo || !neon) return null;
+    const neonTime = formatSavedTime(neon.lastAtIso);
+    const openSetup = saveSync?.onOpenBackupSetup;
+
+    const wrapInteractive = (
+      label: string,
+      title: string,
+      toneClass: string,
+      iconClass: string,
+      spinning = false
+    ) => {
+      const inner = (
+        <>
+          {spinning ? (
+            <RefreshCw className={`w-3 h-3 shrink-0 animate-spin ${iconClass}`} />
+          ) : (
+            <Database className={`w-3 h-3 shrink-0 ${iconClass}`} />
+          )}
+          <span>{label}</span>
+        </>
+      );
+      if (openSetup) {
+        return (
+          <button
+            type="button"
+            onClick={() => openSetup()}
+            title={`${title} Klik untuk membuka Setup Database.`}
+            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold whitespace-nowrap tabular-nums cursor-pointer transition hover:brightness-95 ${toneClass}`}
+          >
+            {inner}
+          </button>
+        );
+      }
+      return (
+        <span
+          title={title}
+          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-semibold whitespace-nowrap tabular-nums ${toneClass}`}
+        >
+          {inner}
+        </span>
+      );
+    };
+
+    if (neon.isSyncing && neon.configured) {
+      return wrapInteractive(
+        "Neon...",
+        "Menyinkronkan data panel ke Neon PostgreSQL (morning-sea-40284138).",
+        "bg-sky-50 border-sky-200 text-sky-800",
+        "text-sky-600",
+        true
+      );
+    }
+    if (isOffline && neon.configured) {
+      return wrapInteractive(
+        "Neon: Antre",
+        "Offline; perubahan menunggu koneksi untuk disinkronkan ke Neon PostgreSQL.",
+        "bg-slate-100 border-slate-200 text-slate-700",
+        "text-slate-500"
+      );
+    }
+    if (neon.configured && neon.lastOk === false) {
+      return wrapInteractive(
+        "Neon: Cek",
+        neon.lastError ||
+          "Sinkronisasi Neon PostgreSQL mengalami kendala. Periksa DATABASE_URL & branch Neon.",
+        "bg-rose-50 border-rose-200 text-rose-800",
+        "text-rose-600"
+      );
+    }
+    if (neon.configured && neon.lastOk === true) {
+      return wrapInteractive(
+        `Neon${neonTime ? ` · ${neonTime}` : " Aktif"}`,
+        "Sinkronisasi otomatis ke Neon PostgreSQL (morning-sea-40284138) aktif.",
+        "bg-emerald-50 border-emerald-200 text-emerald-800",
+        "text-emerald-600"
+      );
+    }
+    if (neon.configured) {
+      return wrapInteractive(
+        "Neon Siaga",
+        "Neon PostgreSQL (morning-sea-40284138) siap menyinkronkan setiap perubahan data.",
+        "bg-teal-50 border-teal-200 text-teal-800",
+        "text-teal-600"
+      );
+    }
+    return wrapInteractive(
+      "Neon: Setup",
+      "Tambahkan DATABASE_URL proyek morning-sea-40284138 di Settings → Secrets / Vercel Env Vars.",
+      "bg-amber-50 border-amber-200 text-amber-800",
+      "text-amber-600"
+    );
+  };
+
   const renderSupabaseBadge = () => {
     const sb = saveSync?.supabaseSync;
     if (isDemo || !sb) return null;
@@ -329,9 +431,9 @@ export function SaveLockStatusBar({
     }
     if (sb.serverFailoverConfigured && sb.serverFailoverLastOk === false) {
       return renderWarningBadge(
-        "Failover Supabase: Cek",
+        "Supabase: Cek",
         sb.serverFailoverLastError ||
-          "Failover server ke Supabase mengalami kendala sementara. Data aman di perangkat.",
+          "Sinkronisasi server ke Supabase (zxrstgpiwkqsajkxdgun) mengalami kendala sementara. Data aman di perangkat.",
         "bg-rose-50 border-rose-200 text-rose-800",
         "text-rose-600"
       );
@@ -340,12 +442,12 @@ export function SaveLockStatusBar({
       const srvTime = formatSavedTime(sb.serverFailoverLastAtIso);
       return (
         <span
-          title="Failover server otomatis ke Supabase aktif saat Firestore mencapai limit harian."
+          title="Sinkronisasi otomatis ke Supabase (zxrstgpiwkqsajkxdgun) aktif selaras dengan Neon PostgreSQL."
           className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-800 text-[11px] font-semibold whitespace-nowrap tabular-nums"
         >
           <Database className="w-3 h-3 text-teal-600 shrink-0" />
           <span>
-            Supabase Failover{srvTime ? ` · ${srvTime}` : " Siaga"}
+            Supabase{srvTime ? ` · ${srvTime}` : " Siaga"}
           </span>
         </span>
       );
@@ -354,7 +456,7 @@ export function SaveLockStatusBar({
       return renderWarningBadge(
         "Supabase: Perlu Sesi",
         sb.lastError ||
-          "Hubungkan sesi Supabase di menu Setup Database agar sinkronisasi otomatis aktif.",
+          "Hubungkan sesi Supabase atau pasang SUPABASE_SERVICE_ROLE_KEY agar sinkronisasi otomatis aktif.",
         "bg-amber-50 border-amber-200 text-amber-800",
         "text-amber-600"
       );
@@ -362,7 +464,7 @@ export function SaveLockStatusBar({
     if (sb.phase === "error") {
       return renderWarningBadge(
         "Supabase: Tertunda",
-        sb.lastError || "Sinkronisasi Supabase tertunda; data aman di lokal & Firestore.",
+        sb.lastError || "Sinkronisasi Supabase tertunda; data aman di perangkat & akan dicoba ulang otomatis.",
         "bg-rose-50 border-rose-200 text-rose-800",
         "text-rose-600"
       );
@@ -422,6 +524,7 @@ export function SaveLockStatusBar({
       >
         <div className="flex flex-wrap items-center gap-2">
           {renderSaveBadge()}
+          {renderNeonBadge()}
           {renderSupabaseBadge()}
           {renderLockBadge()}
           {!isDemo && vaultStats && vaultStats.partitionCount > 0 && (
@@ -498,6 +601,7 @@ export function SaveLockStatusBar({
   return (
     <div className={`inline-flex flex-wrap items-center gap-1.5 no-print ${className}`}>
       {renderSaveBadge()}
+      {renderNeonBadge()}
       {renderSupabaseBadge()}
       {renderLockBadge()}
       {showSaveCta && saveSync?.onSaveNow && (

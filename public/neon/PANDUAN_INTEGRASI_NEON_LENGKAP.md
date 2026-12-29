@@ -1,8 +1,8 @@
 # PANDUAN LENGKAP INTEGRASI & DEPLOY DATABASE NEON POSTGRESQL — SISPERMBG
 
 Panduan langkah demi langkah untuk menghubungkan seluruh panel aplikasi **SISPERMBG** ke proyek **Neon PostgreSQL** Anda:
-- **Project ID:** `wild-fire-71554066`
-- **Halaman Branches:** https://console.neon.tech/app/projects/wild-fire-71554066/branches
+- **Project ID:** `morning-sea-40284138`
+- **Halaman Branches:** https://console.neon.tech/app/projects/morning-sea-40284138/branches
 
 ---
 
@@ -17,7 +17,7 @@ Panduan langkah demi langkah untuk menghubungkan seluruh panel aplikasi **SISPER
 
 ## Tahap 1 — Ambil Connection String (`DATABASE_URL`) dari Neon Console
 
-1. Buka: https://console.neon.tech/app/projects/wild-fire-71554066/branches
+1. Buka: https://console.neon.tech/app/projects/morning-sea-40284138/branches
 2. Pilih branch utama yang akan digunakan (umumnya **`main`** atau **`production`**).
 3. Klik tombol **Connect** di kanan atas halaman branch tersebut.
 4. Pada dialog *Connect to your database*:
@@ -73,13 +73,13 @@ Anda punya **2 cara** (keduanya idempoten / aman dijalankan berulang):
 ### Cara 1 — Otomatis 1 Klik dari Dalam Aplikasi (Disarankan)
 1. Login ke **SISPERMBG** menggunakan akun **Admin**.
 2. Buka tab **Setup Database**.
-3. Pada kartu **Neon PostgreSQL · Proyek wild-fire-71554066**:
+3. Pada kartu **Neon PostgreSQL · Proyek morning-sea-40284138**:
    - Pastikan badge status berubah dari `Menunggu DATABASE_URL` menjadi `Perlu Setup Tabel` (atau `Siap & Lengkap`).
    - Klik tombol **Setup Tabel Otomatis (12 Tabel)**.
 4. Tunggu beberapa detik hingga muncul notifikasi sukses: *"Setup tabel otomatis selesai (12 tabel termasuk 12 rujukan Juknis 2025)."*
 
 ### Cara 2 — Manual Lewat Neon SQL Editor
-1. Buka https://console.neon.tech/app/projects/wild-fire-71554066/branches → pilih branch → **SQL Editor**.
+1. Buka https://console.neon.tech/app/projects/morning-sea-40284138/branches → pilih branch → **SQL Editor**.
 2. Unduh / salin seluruh isi file **`/neon/schema.sql`**.
 3. Tempel di SQL Editor → klik **Run**.
 
@@ -120,9 +120,9 @@ Anda punya **2 cara** (keduanya idempoten / aman dijalankan berulang):
 
 ## Tahap 5 — Strategi Branching & Backup di Neon
 
-Keunggulan proyek **Neon** (`wild-fire-71554066`) adalah fitur **Branching**:
+Keunggulan proyek **Neon** (`morning-sea-40284138`) adalah fitur **Branching**:
 1. Gunakan branch **`main`** khusus untuk **Produksi** (data live SPPG).
-2. Sebelum perubahan besar / reset massal, klik **Create Branch** di https://console.neon.tech/app/projects/wild-fire-71554066/branches (mis. beri nama `backup-2026-12-29` atau `staging`).
+2. Sebelum perubahan besar / reset massal, klik **Create Branch** di https://console.neon.tech/app/projects/morning-sea-40284138/branches (mis. beri nama `backup-2026-12-29` atau `staging`).
 3. Jika terjadi kesalahan input massal, Anda bisa **Restore / Point-in-Time Recovery** dari branch cadangan dalam hitungan detik.
 
 ---

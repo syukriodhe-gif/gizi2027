@@ -13,7 +13,7 @@ import {
 import { getActiveFirebaseIdToken } from "../lib/firebase";
 
 const NEON_BRANCHES_URL =
-  "https://console.neon.tech/app/projects/wild-fire-71554066/branches";
+  "https://console.neon.tech/app/projects/morning-sea-40284138/branches";
 
 interface NeonConnectionInfo {
   configured: boolean;
@@ -282,7 +282,7 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm sm:text-base font-bold text-slate-900">
-                Neon PostgreSQL · Proyek wild-fire-71554066
+                Neon PostgreSQL · Proyek morning-sea-40284138
               </h3>
               <span
                 className={`rounded-md px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${

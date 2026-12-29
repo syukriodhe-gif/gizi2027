@@ -1190,7 +1190,7 @@ const resolveSupabaseServerConfig = (): { url: string; serviceRoleKey: string } 
   const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   if (!serviceRoleKey) return null;
   const rawUrl = String(
-    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "https://fpfcovakkldcujntaxmr.supabase.co"
+    process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "https://zxrstgpiwkqsajkxdgun.supabase.co"
   )
     .trim()
     .replace(/\/rest\/v1\/?$/i, "")
@@ -1460,15 +1460,22 @@ async function pullPartitionsFromSupabaseServer(
 ): Promise<{
   ok: boolean;
   partitions: StoragePartitionRecord[];
+  partitionTimestamps: Record<string, number>;
   updatedAtMs: number;
   error?: string;
 }> {
   const cfg = resolveSupabaseServerConfig();
   if (!cfg) {
-    return { ok: false, partitions: [], updatedAtMs: 0, error: "SUPABASE_SERVICE_ROLE_KEY belum diatur." };
+    return {
+      ok: false,
+      partitions: [],
+      partitionTimestamps: {},
+      updatedAtMs: 0,
+      error: "SUPABASE_SERVICE_ROLE_KEY belum diatur.",
+    };
   }
   if (!targetUserId || !/^[a-zA-Z0-9_.:@-]{1,140}$/.test(targetUserId)) {
-    return { ok: false, partitions: [], updatedAtMs: 0, error: "UID target tidak valid." };
+    return { ok: false, partitions: [], partitionTimestamps: {}, updatedAtMs: 0, error: "UID target tidak valid." };
   }
   const timeoutMs = options?.timeoutMs ?? 6000;
   const controller = new AbortController();
@@ -1487,7 +1494,7 @@ async function pullPartitionsFromSupabaseServer(
       signal: controller.signal,
     });
     if (!resp.ok) {
-      return { ok: false, partitions: [], updatedAtMs: 0, error: `HTTP ${resp.status}` };
+      return { ok: false, partitions: [], partitionTimestamps: {}, updatedAtMs: 0, error: `HTTP ${resp.status}` };
     }
     const rows = (await resp.json().catch(() => [])) as Array<{
       state_key?: string;
@@ -1495,15 +1502,20 @@ async function pullPartitionsFromSupabaseServer(
       updated_at?: string;
     }>;
     const rawMap = new Map<string, string>();
+    const rawTimeMap = new Map<string, number>();
     let maxUpdatedAtMs = 0;
     for (const r of rows) {
       if (!r || typeof r.state_key !== "string" || typeof r.data !== "string") continue;
       rawMap.set(r.state_key, r.data);
       const ts = r.updated_at ? Date.parse(r.updated_at) : 0;
-      if (Number.isFinite(ts) && ts > maxUpdatedAtMs) maxUpdatedAtMs = ts;
+      if (Number.isFinite(ts) && ts > 0) {
+        rawTimeMap.set(r.state_key, ts);
+        if (ts > maxUpdatedAtMs) maxUpdatedAtMs = ts;
+      }
     }
 
     const partitions: StoragePartitionRecord[] = [];
+    const partitionTimestamps: Record<string, number> = {};
     for (const [stateKey, dataStr] of rawMap.entries()) {
       if (!stateKey.startsWith(SERVER_SB_PARTITION_PREFIX)) continue;
       if (stateKey.includes(SERVER_SB_CHUNK_SUFFIX)) continue;
@@ -1531,6 +1543,7 @@ async function pullPartitionsFromSupabaseServer(
           parsed?.kind === "panel_date" || parsed?.kind === "panel_item"
             ? parsed.kind
             : "panel_base";
+        const partTs = rawTimeMap.get(stateKey) || maxUpdatedAtMs || 0;
         partitions.push({
           partitionId: pid,
           panel,
@@ -1545,13 +1558,14 @@ async function pullPartitionsFromSupabaseServer(
           ),
           data: parsed?.data ?? {},
         });
+        partitionTimestamps[pid] = partTs;
       } catch {
         // Skip malformed partition gracefully
       }
     }
-    return { ok: true, partitions, updatedAtMs: maxUpdatedAtMs };
+    return { ok: true, partitions, partitionTimestamps, updatedAtMs: maxUpdatedAtMs };
   } catch (err: any) {
-    return { ok: false, partitions: [], updatedAtMs: 0, error: err?.message || "Gagal membaca Supabase." };
+    return { ok: false, partitions: [], partitionTimestamps: {}, updatedAtMs: 0, error: err?.message || "Gagal membaca Supabase." };
   } finally {
     clearTimeout(timer);
   }
@@ -5869,7 +5883,7 @@ async function startServer() {
 
       await hydrateBackupDbConfigFromFirestore(verified.idToken);
 
-      // Harmonized auto-pull across Neon Console & Supabase so cold starts / new devices always hydrate latest data
+      // Harmonized auto-pull across Neon Console & Supabase with NON-DESTRUCTIVE per-partition newest merge
       const neonReady = isNeonConfigured();
       const sbReady = isSupabaseServerConfigured();
       const [neonPull, sbPull] = await Promise.all([
@@ -5887,41 +5901,41 @@ async function startServer() {
           : Promise.resolve(null),
       ]);
 
-      const considerPartitionSnapshot = (
-        parts: StoragePartitionRecord[],
-        sourceUpdatedAtMs: number
+      const mergedByPid = new Map<
+        string,
+        { part: StoragePartitionRecord; updatedAtMs: number; source: "cache" | "neon" | "supabase" }
+      >();
+      const neonPidSet = new Set<string>();
+      const sbPidSet = new Set<string>();
+      const neonTsMap = new Map<string, number>();
+      const sbTsMap = new Map<string, number>();
+
+      // Seed from local /tmp cache partition index first
+      const cachedPartMap = userPartitionMaps.get(requestedUid);
+      const cachedUpdatedMs = Number(found?.updatedAtMs || 0);
+      if (cachedPartMap && cachedPartMap.size > 0) {
+        for (const [pid, part] of cachedPartMap.entries()) {
+          mergedByPid.set(pid, { part, updatedAtMs: cachedUpdatedMs, source: "cache" });
+        }
+      }
+
+      const considerMergedPart = (
+        part: StoragePartitionRecord,
+        tsMs: number,
+        source: "neon" | "supabase"
       ) => {
-        if (!Array.isArray(parts) || parts.length === 0) return;
-        const reassembled = reassembleWorkspaceFromPartitions(parts);
-        const ws: Record<string, any> = {
-          ...reassembled,
-          uid: requestedUid,
-          email: targetEmail || found?.email || "",
-          schemaVersion: Number(reassembled?.schemaVersion || 3),
-          updatedAtMs: sourceUpdatedAtMs || Date.now(),
-        };
-        if (!found || sourceUpdatedAtMs > Number(found.updatedAtMs || 0)) {
-          found = {
-            uid: requestedUid,
-            email: targetEmail || found?.email || "",
-            namaLengkap: found?.namaLengkap || "",
-            namaSPPG: found?.namaSPPG || ws.profile?.namaLembaga || "",
-            updatedAtMs: sourceUpdatedAtMs || Date.now(),
-            updatedAtIso: new Date(sourceUpdatedAtMs || Date.now()).toISOString(),
-            workspace: ws,
-          };
-          userWorkspaceBackups.set(requestedUid, found);
-          syncUserPartitionIndex(requestedUid, parts, { replaceAll: true });
-          schedulePersistUserBackups();
+        const cur = mergedByPid.get(part.partitionId);
+        if (!cur || tsMs > cur.updatedAtMs) {
+          mergedByPid.set(part.partitionId, { part, updatedAtMs: tsMs, source });
         }
       };
 
+      let neonHasData = false;
       if (neonPull?.ok && neonPull.partitions.length > 0) {
-        let neonMaxMs = 0;
-        const neonParts: StoragePartitionRecord[] = [];
+        neonHasData = true;
         for (const p of neonPull.partitions) {
           const ts = Date.parse(p.updatedAt || "");
-          if (Number.isFinite(ts) && ts > neonMaxMs) neonMaxMs = ts;
+          const safeTs = Number.isFinite(ts) && ts > 0 ? ts : 0;
           const panel = String(p.panel || "") as StoragePanelId;
           if (!VALID_STORAGE_PANELS.has(panel)) continue;
           const kind: StoragePartitionKind =
@@ -5932,7 +5946,7 @@ async function startServer() {
           } catch {
             continue;
           }
-          neonParts.push({
+          const rec: StoragePartitionRecord = {
             partitionId: p.partitionId,
             panel,
             kind,
@@ -5945,13 +5959,70 @@ async function startServer() {
               p.dateKey || undefined
             ),
             data: parsedData,
-          });
+          };
+          neonPidSet.add(p.partitionId);
+          neonTsMap.set(p.partitionId, safeTs);
+          considerMergedPart(rec, safeTs, "neon");
         }
-        considerPartitionSnapshot(neonParts, neonMaxMs);
       }
 
+      let sbHasData = false;
       if (sbPull?.ok && sbPull.partitions.length > 0) {
-        considerPartitionSnapshot(sbPull.partitions, sbPull.updatedAtMs);
+        sbHasData = true;
+        for (const p of sbPull.partitions) {
+          const safeTs = Number(sbPull.partitionTimestamps?.[p.partitionId] || sbPull.updatedAtMs || 0);
+          sbPidSet.add(p.partitionId);
+          sbTsMap.set(p.partitionId, safeTs);
+          considerMergedPart(p, safeTs, "supabase");
+        }
+      }
+
+      const mergedFromSources = Array.from(
+        new Set(Array.from(mergedByPid.values()).map((e) => e.source))
+      );
+
+      if (mergedByPid.size > 0 && (neonHasData || sbHasData)) {
+        const mergedParts = Array.from(mergedByPid.values()).map((e) => e.part);
+        const maxMergedMs = Array.from(mergedByPid.values()).reduce(
+          (acc, e) => (e.updatedAtMs > acc ? e.updatedAtMs : acc),
+          cachedUpdatedMs
+        );
+        const reassembled = reassembleWorkspaceFromPartitions(mergedParts);
+        const ws: Record<string, any> = {
+          ...reassembled,
+          uid: requestedUid,
+          email: targetEmail || found?.email || "",
+          schemaVersion: Number(reassembled?.schemaVersion || 3),
+          updatedAtMs: maxMergedMs || Date.now(),
+        };
+        found = {
+          uid: requestedUid,
+          email: targetEmail || found?.email || "",
+          namaLengkap: found?.namaLengkap || "",
+          namaSPPG: found?.namaSPPG || ws.profile?.namaLembaga || "",
+          updatedAtMs: maxMergedMs || Date.now(),
+          updatedAtIso: new Date(maxMergedMs || Date.now()).toISOString(),
+          workspace: ws,
+        };
+        userWorkspaceBackups.set(requestedUid, found);
+        syncUserPartitionIndex(requestedUid, mergedParts, { replaceAll: true });
+        schedulePersistUserBackups();
+
+        // Flag catch-up if either DB is missing or older on any merged partition
+        if (neonReady) {
+          const neonBehind = Array.from(mergedByPid.entries()).some(
+            ([pid, entry]) =>
+              !neonPidSet.has(pid) || (neonTsMap.get(pid) || 0) + 1000 < entry.updatedAtMs
+          );
+          if (neonBehind) serverUserNeonFullSynced.set(requestedUid, false);
+        }
+        if (sbReady) {
+          const sbBehind = Array.from(mergedByPid.entries()).some(
+            ([pid, entry]) =>
+              !sbPidSet.has(pid) || (sbTsMap.get(pid) || 0) + 1000 < entry.updatedAtMs
+          );
+          if (sbBehind) serverUserSupabaseFullSynced.set(requestedUid, false);
+        }
       }
 
       res.json({
@@ -5962,6 +6033,7 @@ async function startServer() {
         githubServerConfigured: false,
         neonServerConfigured: neonReady,
         supabaseServerConfigured: sbReady,
+        mergedFromSources,
       });
     } catch (err: any) {
       console.error("[BackupRelay GET Error]:", err);

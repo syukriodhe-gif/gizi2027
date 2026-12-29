@@ -14,7 +14,7 @@
 import crypto from "crypto";
 import { neon } from "@neondatabase/serverless";
 
-export const NEON_PROJECT_ID = "wild-fire-71554066";
+export const NEON_PROJECT_ID = "morning-sea-40284138";
 export const NEON_BRANCHES_URL = `https://console.neon.tech/app/projects/${NEON_PROJECT_ID}/branches`;
 
 const ALLOWED_PANELS = new Set([

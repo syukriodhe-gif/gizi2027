@@ -1,6 +1,6 @@
 -- ============================================================================
 -- SISPERMBG — Reset Seluruh Data Operasional Pengguna di Neon PostgreSQL
--- Proyek Neon: https://console.neon.tech/app/projects/wild-fire-71554066/branches
+-- Proyek Neon: https://console.neon.tech/app/projects/morning-sea-40284138/branches
 --
 -- PERINGATAN:
 --   Skrip ini MENGOSONGKAN seluruh data operasional pengguna di database Neon

@@ -1272,7 +1272,7 @@ export default function DatabaseCommandPanel({
             )}
           </div>
           <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
-            Proyek: <strong className="font-mono text-slate-800">wild-fire-71554066</strong> · Sinkron terakhir:{" "}
+            Proyek: <strong className="font-mono text-slate-800">morning-sea-40284138</strong> · Sinkron terakhir:{" "}
             <strong>{formatClockTime(backupDbStatus.lastNeonMirrorAtIso)}</strong>
           </p>
         </div>
@@ -1304,7 +1304,7 @@ export default function DatabaseCommandPanel({
             )}
           </div>
           <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
-            Proyek: <strong className="font-mono text-slate-800">{supabaseSyncState?.projectRef || "fpfcovakkldcujntaxmr"}</strong> · Terakhir:{" "}
+            Proyek: <strong className="font-mono text-slate-800">{supabaseSyncState?.projectRef || "zxrstgpiwkqsajkxdgun"}</strong> · Terakhir:{" "}
             <strong>
               {formatClockTime(
                 supabaseSyncState?.lastSyncedAtIso ||
@@ -1315,7 +1315,7 @@ export default function DatabaseCommandPanel({
         </div>
       </div>
 
-      {/* Neon PostgreSQL Integration Card (wild-fire-71554066) */}
+      {/* Neon PostgreSQL Integration Card (morning-sea-40284138) */}
       {!isDemoUser && (
         <NeonSetupCard
           isAdminUser={isAdminUser}

@@ -1,0 +1,7 @@
+id,user_id,nomor_po,tanggal_po,nama_sheet,nama_pemasok,kontak_pemasok,kategori_bahan,nama_bahan,jumlah,satuan,harga_satuan,total_harga,status_po,keterangan
+po-001,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","UD Berkah Pangan","081223344556","Bahan Pokok","Beras giling, mentah",46.5,KG,16000,744000,dikirim,"Kirim jam 05.30 WIB"
+po-002,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","CV Sumber Protein","081334455667","Lauk Hewani","Ayam, daging, segar",45,KG,40000,1800000,dikirim,"Potong bersih tanpa ceker"
+po-003,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","CV Sumber Protein","081334455667","Lauk Hewani","Telur ayam ras, segar",8,RAK,54000,432000,diterima,"Kemasan utuh tidak retak"
+po-004,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","Koperasi Tani Segar","081445566778","Lauk Nabati","Tempe kedelai murni",15.5,KG,14000,217000,diterima,"Fresh produksi pagi"
+po-005,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","Koperasi Tani Segar","081445566778","Sayuran","Buncis, segar",14.5,KG,18000,261000,draft,"Pilih kualitas hijau muda"
+po-006,demo-uid-001,"PO/SPPG-JBR/2027/01/001",2027-01-04,"Nota Pesanan Harian","Toko Buah Nusantara","081556677889","Buah","Pisang ambon, segar",30,SISIR,22000,660000,draft,"Tingkat kematangan siap konsumsi"

@@ -1,0 +1,7 @@
+id,user_id,id_sppg,hari_ke,tanggal,nama_unit,alamat_desa,tipe_unit,kategori,balita_target_id,porsi_besar,porsi_kecil,bumil,busui,balita,mp_asi,alergi_besar,alergi_kecil,sampel_besar,sampel_kecil
+pm-001,demo-uid-001,SPPG-JBR-001,1,2027-01-04,"TK Negeri Pembina Sukamaju","Kel. Sukamaju",sekolah,tk_paud_lb,"",0,85,0,0,0,0,0,2,0,1
+pm-002,demo-uid-001,SPPG-JBR-001,1,2027-01-04,"SDN Sukamaju 01","Kel. Sukamaju",sekolah,sd_mi_slb,"",160,145,0,0,0,0,4,3,1,1
+pm-003,demo-uid-001,SPPG-JBR-001,1,2027-01-04,"SMPN 12 Bandung","Kel. Sukajadi",sekolah,smp_mts_smplb,"",240,0,0,0,0,0,5,0,1,0
+pm-004,demo-uid-001,SPPG-JBR-001,1,2027-01-04,"Guru & Pendidik SDN Sukamaju 01","Kel. Sukamaju",tenaga,pendidik,"",22,0,0,0,0,0,0,0,0,0
+pm-005,demo-uid-001,SPPG-JBR-001,1,2027-01-04,"Posyandu Melati RW 04","Kel. Sukamaju",tiga_b,posyandu_3b,"anak_balita",28,42,16,12,42,6,1,1,1,1
+pm-006,demo-uid-001,SPPG-JBR-001,2,2027-01-05,"SDN Sukamaju 01","Kel. Sukamaju",sekolah,sd_mi_slb,"",160,145,0,0,0,0,4,3,1,1

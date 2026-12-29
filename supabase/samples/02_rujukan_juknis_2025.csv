@@ -1,0 +1,13 @@
+no,kode_sasaran,kelompok,distribusi,rujukan_akg,energi_min,energi_max,protein_min,protein_max,lemak_min,lemak_max,kh_min,kh_max,serat_min,serat_max,sumber_regulasi
+1,tk_paud_lb,"Siswa TK/PAUD/LB","Pagi","20-25%",280,350,5,6.3,10,12.5,44,55,,,"Juknis BGN No. 401.1/2025"
+2,sd_kecil,"Siswa SD/MI/SLB Kelas 1-3","Pagi","20-25%",330,413,8,10,11,13.8,50,62.5,,,"Juknis BGN No. 401.1/2025"
+3,sd_besar,"Siswa SD/MI/SLB Kelas 4-6","Siang","30-35%",585,683,15.8,18.4,19.5,22.8,87,101.5,,,"Juknis BGN No. 401.1/2025"
+4,smp,"Siswa SMP/MTS/SMPLB","Siang","30-35%",668,779,20.3,23.6,22.5,26.3,97.7,113.8,,,"Juknis BGN No. 401.1/2025"
+5,sma,"Siswa SMA/SMK/MK/MASMALB","Siang","30-35%",713,831,21,24.5,22.5,26.3,105,122.5,,,"Juknis BGN No. 401.1/2025"
+6,pendidik,"Pendidik","Siang","30-35%",713,831,21,24.5,22.5,26.3,105,122.5,,,"Juknis BGN No. 401.1/2025"
+7,tenaga_kependidikan,"Tenaga Pendidikan","Siang","30-35%",713,831,21,24.5,22.5,26.3,105,122.5,,,"Juknis BGN No. 401.1/2025"
+8,anak_balita,"Anak Balita","Siang","30-35%",405,473,6,7,13.5,15.8,64.5,75.3,,,"Juknis BGN No. 401.1/2025"
+9,anak_balita_13_59,"Anak Balita Usia 13-59 Bulan","Siang","20-25%",270,338,4,5,9,11.3,43,53.8,,,"Juknis BGN No. 401.1/2025"
+10,balita_6_11,"Balita 6-11 Bulan","Siang","30-35%",240,280,4.5,5.2,10.5,12.2,31.5,36.7,,,"Juknis BGN No. 401.1/2025"
+11,ibu_hamil,"Ibu Hamil","Siang","30-35%",753,879,22.1,25.8,20.2,23.6,118.5,138.3,,,"Juknis BGN No. 401.1/2025"
+12,ibu_menyusui,"Ibu Menyusui","Siang","30-35%",782,912,26.3,30.6,20.2,23.5,123,143.5,,,"Juknis BGN No. 401.1/2025"

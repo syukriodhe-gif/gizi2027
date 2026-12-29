@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SISPERMBG — Web App Google Sheets</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { font-family: Inter, system-ui, -apple-system, sans-serif; }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col">
+
+  <!-- HEADER -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-[1500px] mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-10 h-10 rounded-xl bg-teal-700 text-white font-black flex items-center justify-center text-sm shadow-sm shrink-0">
+          SBG
+        </div>
+        <div class="min-w-0">
+          <div class="font-extrabold text-slate-900 text-base leading-tight truncate">
+            SISPERMBG — Web App Google Sheets
+          </div>
+          <div class="text-xs text-slate-500 flex items-center gap-2 flex-wrap">
+            <span id="dbStatusBadge" class="font-semibold text-amber-700">Memeriksa database...</span>
+            <span id="userEmailText" class="text-slate-400"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 flex-wrap">
+        <button
+          type="button"
+          onclick="runAutoSetup()"
+          id="btnAutoSetup"
+          class="px-3 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60 transition"
+        >
+          Setup Database Otomatis
+        </button>
+        <button
+          type="button"
+          onclick="runSeedSamples()"
+          id="btnSeedSamples"
+          class="px-3 py-2 rounded-lg bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-xs font-bold cursor-pointer disabled:opacity-60 transition"
+        >
+          Isi Data Sampel
+        </button>
+        <a
+          id="btnOpenSheet"
+          href="#"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="hidden px-3 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 text-xs font-bold transition"
+        >
+          Buka Google Sheet ↗
+        </a>
+      </div>
+    </div>
+
+    <!-- MODULE TABS -->
+    <div class="border-t border-slate-100 bg-slate-50/70">
+      <div id="moduleTabs" class="max-w-[1500px] mx-auto px-4 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar"></div>
+    </div>
+  </header>
+
+  <!-- NOTIFICATION BANNER -->
+  <div id="toastBar" class="hidden max-w-[1500px] w-full mx-auto px-4 pt-3">
+    <div id="toastInner" class="rounded-xl px-4 py-2.5 text-xs font-semibold border flex items-center justify-between gap-2 shadow-xs">
+      <span id="toastText"></span>
+      <button type="button" onclick="hideToast()" class="text-[11px] font-bold opacity-75 hover:opacity-100 cursor-pointer">Tutup</button>
+    </div>
+  </div>
+
+  <!-- MAIN CONTENT -->
+  <main class="flex-1 max-w-[1500px] w-full mx-auto px-4 py-4 space-y-4">
+    <!-- SUMMARY CARDS -->
+    <section class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+      <div class="bg-white border border-slate-200 rounded-xl p-3.5">
+        <div class="text-[11px] font-semibold text-slate-500">Status Database</div>
+        <div id="statStatus" class="text-sm font-extrabold text-slate-900 mt-1">-</div>
+      </div>
+      <div class="bg-white border border-slate-200 rounded-xl p-3.5">
+        <div class="text-[11px] font-semibold text-slate-500">Modul Aktif</div>
+        <div id="statActiveModule" class="text-sm font-extrabold text-teal-800 mt-1 truncate">-</div>
+      </div>
+      <div class="bg-white border border-slate-200 rounded-xl p-3.5">
+        <div class="text-[11px] font-semibold text-slate-500">Baris pada Modul Ini</div>
+        <div id="statRowCount" class="text-lg font-extrabold text-slate-900 mt-0.5 tabular-nums">0</div>
+      </div>
+      <div class="bg-white border border-slate-200 rounded-xl p-3.5">
+        <div class="text-[11px] font-semibold text-slate-500">Total Seluruh Data</div>
+        <div id="statTotalRows" class="text-lg font-extrabold text-emerald-700 mt-0.5 tabular-nums">0</div>
+      </div>
+    </section>
+
+    <!-- SETUP EMPTY PROMPT -->
+    <section id="setupCallout" class="hidden bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div>
+        <div class="text-sm font-bold text-amber-950">Database Google Sheets Belum Dibuat</div>
+        <p class="text-xs text-amber-800 mt-0.5">
+          Klik <strong>Setup Database Otomatis</strong> untuk membuat Spreadsheet lengkap berisi 9 sheet modul Sispermbg beserta 12 standar baku Rujukan Juknis 2025 secara instan.
+        </p>
+      </div>
+      <button
+        type="button"
+        onclick="runAutoSetup()"
+        class="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold whitespace-nowrap cursor-pointer"
+      >
+        Buat Database Sekarang
+      </button>
+    </section>
+
+    <!-- TABLE TOOLBAR -->
+    <section class="bg-white border border-slate-200 rounded-xl shadow-2xs overflow-hidden">
+      <div class="p-3.5 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div class="flex items-center gap-2 flex-1 min-w-0">
+          <input
+            type="text"
+            id="searchInput"
+            oninput="renderTable()"
+            placeholder="Cari data pada modul ini..."
+            class="w-full sm:w-80 px-3 py-1.5 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500"
+          />
+          <button
+            type="button"
+            onclick="loadActiveSheet()"
+            class="px-3 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap"
+          >
+            Muat Ulang
+          </button>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onclick="exportActiveCsv()"
+            class="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer whitespace-nowrap"
+          >
+            Unduh CSV
+          </button>
+          <button
+            type="button"
+            id="btnAddRow"
+            onclick="openRowModal(null)"
+            class="px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+          >
+            + Tambah Data
+          </button>
+        </div>
+      </div>
+
+      <!-- TABLE -->
+      <div class="overflow-x-auto">
+        <table class="min-w-full text-xs text-left border-collapse">
+          <thead id="tableHead" class="bg-slate-100 text-slate-700 border-b border-slate-200"></thead>
+          <tbody id="tableBody" class="divide-y divide-slate-100"></tbody>
+        </table>
+      </div>
+      <div id="tableEmpty" class="hidden py-10 px-4 text-center text-xs text-slate-500">
+        Belum ada data pada modul ini. Klik <strong>+ Tambah Data</strong> atau <strong>Isi Data Sampel</strong>.
+      </div>
+      <div id="tableLoading" class="hidden py-10 px-4 text-center text-xs font-semibold text-teal-700">
+        Memuat data dari Google Sheets...
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL FORM TAMBAH / EDIT -->
+  <div id="rowModal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 w-full max-w-3xl max-h-[90vh] flex flex-col shadow-xl overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+        <h2 id="rowModalTitle" class="text-sm font-extrabold text-slate-900">Tambah Data</h2>
+        <button type="button" onclick="closeRowModal()" class="text-xs font-bold text-slate-500 hover:text-slate-900 cursor-pointer">Tutup</button>
+      </div>
+      <form id="rowForm" onsubmit="submitRowForm(event)" class="overflow-y-auto p-5 space-y-4">
+        <div id="rowFormFields" class="grid grid-cols-1 sm:grid-cols-2 gap-3.5"></div>
+        <div class="pt-3 border-t border-slate-200 flex items-center justify-end gap-2 sticky bottom-0 bg-white">
+          <button type="button" onclick="closeRowModal()" class="px-4 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer">Batal</button>
+          <button type="submit" id="btnSaveRow" class="px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer disabled:opacity-60">Simpan Data</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MODAL KONFIRMASI (Pengganti window.confirm) -->
+  <div id="confirmModal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 w-full max-w-sm p-5 shadow-xl space-y-3">
+      <h3 id="confirmTitle" class="text-sm font-extrabold text-slate-900">Konfirmasi</h3>
+      <p id="confirmMessage" class="text-xs text-slate-600 leading-relaxed"></p>
+      <div class="flex items-center justify-end gap-2 pt-2">
+        <button type="button" onclick="resolveConfirm(false)" class="px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold cursor-pointer">Batal</button>
+        <button type="button" id="confirmOkBtn" onclick="resolveConfirm(true)" class="px-3.5 py-1.5 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-bold cursor-pointer">Ya, Lanjutkan</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================================
+    // KONSTANTA NOTIFIKASI & KONFIGURASI FIELD
+    // =========================================================================
+    const NOTIF = {
+      SAVING: 'Proses menyimpan perubahan.',
+      PROFILE_OK: 'Data profil berhasil diperbarui.',
+      PROFILE_FAIL: 'Gagal menyimpan perubahan.',
+      OPERATIONAL_OK: 'Data telah tersimpan.',
+      SOP_CONFIRM: 'Simpan perubahan SOP?',
+      SOP_OK: 'SOP telah diperbarui.',
+      NETWORK_ERR: 'Gagal menyimpan data. Periksa koneksi Anda.'
+    };
+
+    const SELECT_OPTIONS = {
+      paper_size: ['A4', 'F4'],
+      tipe_unit: ['sekolah', 'tiga_b', 'tenaga', 'sampel'],
+      kategori: ['tk_paud_lb', 'sd_mi_slb', 'smp_mts_smplb', 'sma_smk_ma', 'pendidik', 'tenaga_kependidikan', 'posyandu_3b', 'sampel'],
+      diet_type: ['Standar', 'Alergi', 'Kering', 'MP-ASI'],
+      durasi_tipe: ['1_hari', '1_minggu', '2_minggu', '3_minggu', '4_minggu', '1_bulan'],
+      hari_kerja_per_minggu: ['5', '6', '7'],
+      tipe_entri: ['koleksi_menu', 'standar_resep'],
+      jenis_menu: ['Basah', 'Alergi', 'Kering', 'MP-ASI', '3B-Basah', '3B-Alergi', '3B-Kering'],
+      porsi_tipe: ['besar', 'kecil'],
+      formula: ['kg', 'potong', 'ekor', 'buah', 'butir'],
+      satuan_po: ['KG', 'RAK', 'PCS', 'CETAKAN', 'GEN', 'LITER', 'SISIR'],
+      satuan: ['KG', 'RAK', 'PCS', 'CETAKAN', 'GEN', 'LITER', 'SISIR'],
+      status_po: ['draft', 'dikirim', 'diterima', 'selesai', 'batal'],
+      sub_tab: ['organoleptik', 'pemorsian', 'sampel', 'penyimpanan', 'suhu_masak', 'pendinginan', 'suhu_ompreng'],
+      status_hasil: ['aman', 'ok', 'nok', 'tidak_aman', 'belum'],
+      zona_waktu: ['WIB', 'WITA', 'WIT'],
+      onboarding_completed: ['true', 'false'],
+      is_locked: ['false', 'true'],
+      posted: ['false', 'true']
+    };
+
+    const NUMERIC_FIELDS = new Set([
+      'no', 'hari_ke', 'porsi_besar', 'porsi_kecil', 'bumil', 'busui', 'balita', 'mp_asi',
+      'alergi_besar', 'alergi_kecil', 'sampel_besar', 'sampel_kecil', 'hari_kerja_per_minggu',
+      'energi_min', 'energi_max', 'protein_min', 'protein_max', 'lemak_min', 'lemak_max',
+      'kh_min', 'kh_max', 'serat_min', 'serat_max', 'berat_bb', 'harga_satuan', 'bdd',
+      'energi_kkal', 'protein_g', 'lemak_g', 'kh_g', 'serat_g', 'est_harga_porsi',
+      'bk_gram', 'jumlah_manfaat', 'buffer_pct', 'bumbu_pct', 'total_kebutuhan_kg',
+      'total_harga', 'jumlah'
+    ]);
+
+    const DATE_FIELDS = new Set(['tanggal', 'tanggal_po', 'awal_periode_berikutnya']);
+    const READONLY_FIELDS = new Set(['updated_at']);
+
+    // =========================================================================
+    // STATE APLIKASI
+    // =========================================================================
+    let state = {
+      initialized: false,
+      spreadsheetUrl: '',
+      schemas: [],
+      counts: {},
+      activeModule: 'Profil_SPPG',
+      headers: [],
+      rows: [],
+      editingKey: null
+    };
+
+    let confirmResolver = null;
+    let toastTimer = null;
+
+    function showToast(tone, text, autoHideMs) {
+      const bar = document.getElementById('toastBar');
+      const inner = document.getElementById('toastInner');
+      const span = document.getElementById('toastText');
+      span.textContent = text;
+      inner.className = 'rounded-xl px-4 py-2.5 text-xs font-semibold border flex items-center justify-between gap-2 shadow-xs ';
+      if (tone === 'success') {
+        inner.className += 'bg-emerald-50 border-emerald-200 text-emerald-900';
+      } else if (tone === 'error') {
+        inner.className += 'bg-rose-50 border-rose-200 text-rose-900';
+      } else {
+        inner.className += 'bg-sky-50 border-sky-200 text-sky-900';
+      }
+      bar.classList.remove('hidden');
+      if (toastTimer) clearTimeout(toastTimer);
+      if (autoHideMs !== 0) {
+        toastTimer = setTimeout(hideToast, autoHideMs || 4200);
+      }
+    }
+
+    function hideToast() {
+      document.getElementById('toastBar').classList.add('hidden');
+    }
+
+    function askConfirm(title, message, okLabel) {
+      return new Promise(function (resolve) {
+        confirmResolver = resolve;
+        document.getElementById('confirmTitle').textContent = title;
+        document.getElementById('confirmMessage').textContent = message;
+        document.getElementById('confirmOkBtn').textContent = okLabel || 'Ya, Lanjutkan';
+        document.getElementById('confirmModal').classList.remove('hidden');
+      });
+    }
+
+    function resolveConfirm(answer) {
+      document.getElementById('confirmModal').classList.add('hidden');
+      if (confirmResolver) {
+        const fn = confirmResolver;
+        confirmResolver = null;
+        fn(answer);
+      }
+    }
+
+    function escapeHtml(val) {
+      return String(val === null || val === undefined ? '' : val)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#039;');
+    }
+
+    function prettifyField(field) {
+      return field.replace(/_/g, ' ').replace(/\b\w/g, function (c) { return c.toUpperCase(); });
+    }
+
+    function getActiveSchema() {
+      return state.schemas.find(function (s) { return s.id === state.activeModule; }) || state.schemas[0];
+    }
+
+    // =========================================================================
+    // BOOTSTRAP & NAVIGASI MODUL
+    // =========================================================================
+    function initApp() {
+      if (typeof google === 'undefined' || !google.script || !google.script.run) {
+        showToast('error', 'Halaman ini harus dijalankan sebagai Web App Google Apps Script.', 0);
+        return;
+      }
+      google.script.run
+        .withSuccessHandler(function (res) {
+          state.initialized = Boolean(res.initialized);
+          state.spreadsheetUrl = res.spreadsheetUrl || '';
+          state.schemas = res.schemas || [];
+          state.counts = res.counts || {};
+          document.getElementById('userEmailText').textContent = res.userEmail ? '• ' + res.userEmail : '';
+          updateHeaderStatus();
+          renderTabs();
+          if (state.initialized) {
+            document.getElementById('setupCallout').classList.add('hidden');
+            loadActiveSheet();
+          } else {
+            document.getElementById('setupCallout').classList.remove('hidden');
+            document.getElementById('tableEmpty').classList.remove('hidden');
+          }
+        })
+        .withFailureHandler(function (err) {
+          showToast('error', NOTIF.NETWORK_ERR + ' (' + (err.message || err) + ')', 0);
+        })
+        .apiGetBootstrap();
+    }
+
+    function updateHeaderStatus() {
+      const badge = document.getElementById('dbStatusBadge');
+      const statStatus = document.getElementById('statStatus');
+      const openBtn = document.getElementById('btnOpenSheet');
+      const total = Object.keys(state.counts).reduce(function (sum, k) {
+        return sum + (Number(state.counts[k]) || 0);
+      }, 0);
+      document.getElementById('statTotalRows').textContent = total.toLocaleString('id-ID');
+
+      if (state.initialized && state.spreadsheetUrl) {
+        badge.textContent = 'Terhubung ke Google Sheets';
+        badge.className = 'font-semibold text-emerald-700';
+        statStatus.textContent = 'Aktif • Tersinkron';
+        statStatus.className = 'text-sm font-extrabold text-emerald-700 mt-1';
+        openBtn.href = state.spreadsheetUrl;
+        openBtn.classList.remove('hidden');
+      } else {
+        badge.textContent = 'Belum Diinisialisasi';
+        badge.className = 'font-semibold text-amber-700';
+        statStatus.textContent = 'Perlu Setup Awal';
+        statStatus.className = 'text-sm font-extrabold text-amber-700 mt-1';
+        openBtn.classList.add('hidden');
+      }
+
+      const activeSchema = getActiveSchema();
+      document.getElementById('statActiveModule').textContent = activeSchema ? activeSchema.label : '-';
+      document.getElementById('statRowCount').textContent = String(state.counts[state.activeModule] || state.rows.length || 0);
+    }
+
+    function renderTabs() {
+      const wrap = document.getElementById('moduleTabs');
+      wrap.innerHTML = state.schemas.map(function (sc) {
+        const isActive = sc.id === state.activeModule;
+        const count = state.counts[sc.id] || 0;
+        const cls = isActive
+          ? 'bg-teal-700 text-white border-teal-700 shadow-xs'
+          : 'bg-white text-slate-700 border-slate-200 hover:border-teal-300 hover:text-teal-800';
+        return (
+          '<button type="button" onclick="switchModule(\'' + escapeHtml(sc.id) + '\')" ' +
+          'class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition ' + cls + '">' +
+          '<span>' + escapeHtml(sc.label) + '</span>' +
+          '<span class="px-1.5 py-0.5 rounded text-[10px] font-extrabold ' + (isActive ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-600') + '">' + count + '</span>' +
+          '</button>'
+        );
+      }).join('');
+    }
+
+    function switchModule(moduleId) {
+      state.activeModule = moduleId;
+      document.getElementById('searchInput').value = '';
+      renderTabs();
+      updateHeaderStatus();
+      if (state.initialized) {
+        loadActiveSheet();
+      }
+    }
+
+    // =========================================================================
+    // AKSI DATABASE OTOMATIS & DATA SAMPEL
+    // =========================================================================
+    function runAutoSetup() {
+      const btn = document.getElementById('btnAutoSetup');
+      btn.disabled = true;
+      showToast('info', 'Menyiapkan 9 sheet modul & Rujukan Juknis 2025...', 0);
+      google.script.run
+        .withSuccessHandler(function (res) {
+          btn.disabled = false;
+          state.initialized = true;
+          state.spreadsheetUrl = res.spreadsheetUrl || state.spreadsheetUrl;
+          state.counts = res.counts || state.counts;
+          document.getElementById('setupCallout').classList.add('hidden');
+          updateHeaderStatus();
+          renderTabs();
+          showToast('success', 'Database Google Sheets siap digunakan!');
+          loadActiveSheet();
+        })
+        .withFailureHandler(function (err) {
+          btn.disabled = false;
+          showToast('error', NOTIF.NETWORK_ERR + ' (' + (err.message || err) + ')', 6000);
+        })
+        .apiSetupDatabase();
+    }
+
+    function runSeedSamples() {
+      const btn = document.getElementById('btnSeedSamples');
+      btn.disabled = true;
+      showToast('info', 'Mengisi data sampel pada modul yang masih kosong...', 0);
+      google.script.run
+        .withSuccessHandler(function (res) {
+          btn.disabled = false;
+          state.initialized = true;
+          state.counts = res.counts || state.counts;
+          updateHeaderStatus();
+          renderTabs();
+          showToast('success', res.message || NOTIF.OPERATIONAL_OK);
+          loadActiveSheet();
+        })
+        .withFailureHandler(function (err) {
+          btn.disabled = false;
+          showToast('error', NOTIF.NETWORK_ERR + ' (' + (err.message || err) + ')', 6000);
+        })
+        .apiSeedSampleData();
+    }
+
+    // =========================================================================
+    // BACA & TAMPILKAN TABEL
+    // =========================================================================
+    function loadActiveSheet() {
+      document.getElementById('tableLoading').classList.remove('hidden');
+      document.getElementById('tableEmpty').classList.add('hidden');
+      document.getElementById('tableBody').innerHTML = '';
+
+      const moduleToLoad = state.activeModule;
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (moduleToLoad !== state.activeModule) return;
+          document.getElementById('tableLoading').classList.add('hidden');
+          state.headers = res.headers || [];
+          state.rows = res.rows || [];
+          state.counts[moduleToLoad] = state.rows.length;
+          updateHeaderStatus();
+          renderTabs();
+          renderTable();
+        })
+        .withFailureHandler(function (err) {
+          document.getElementById('tableLoading').classList.add('hidden');
+          showToast('error', NOTIF.NETWORK_ERR + ' (' + (err.message || err) + ')', 6000);
+        })
+        .apiGetSheetRows(moduleToLoad);
+    }
+
+    function renderTable() {
+      const head = document.getElementById('tableHead');
+      const body = document.getElementById('tableBody');
+      const empty = document.getElementById('tableEmpty');
+      const q = (document.getElementById('searchInput').value || '').trim().toLowerCase();
+      const schema = getActiveSchema();
+      const isLog = state.activeModule === 'Log_Sinkronisasi';
+
+      if (!state.headers.length) {
+        head.innerHTML = '';
+        body.innerHTML = '';
+        empty.classList.remove('hidden');
+        return;
+      }
+
+      const displayHeaders = state.headers.filter(function (h) { return h !== 'user_id' && h !== 'detail_json'; });
+      head.innerHTML =
+        '<tr>' +
+        (!isLog ? '<th class="px-3 py-2.5 font-extrabold whitespace-nowrap sticky left-0 bg-slate-100 z-10 border-r border-slate-200">Aksi</th>' : '') +
+        displayHeaders.map(function (h) {
+          return '<th class="px-3 py-2.5 font-extrabold whitespace-nowrap">' + escapeHtml(prettifyField(h)) + '</th>';
+        }).join('') +
+        '</tr>';
+
+      const filtered = state.rows.filter(function (row) {
+        if (!q) return true;
+        return state.headers.some(function (h) {
+          return String(row[h] === undefined ? '' : row[h]).toLowerCase().indexOf(q) !== -1;
+        });
+      });
+
+      if (!filtered.length) {
+        body.innerHTML = '';
+        empty.classList.remove('hidden');
+        return;
+      }
+      empty.classList.add('hidden');
+
+      const keyField = (schema && schema.keyField) || 'id';
+      body.innerHTML = filtered.map(function (row) {
+        const keyVal = String(row[keyField] || '');
+        const encodedKey = encodeURIComponent(keyVal);
+        return (
+          '<tr class="hover:bg-slate-50/80 transition">' +
+          (!isLog
+            ? '<td class="px-3 py-2 whitespace-nowrap sticky left-0 bg-white border-r border-slate-100">' +
+                '<div class="flex items-center gap-1.5">' +
+                  '<button type="button" onclick="openRowModalByKey(\'' + encodedKey + '\')" class="px-2 py-1 rounded bg-sky-50 hover:bg-sky-100 text-sky-800 font-bold text-[11px] cursor-pointer">Edit</button>' +
+                  '<button type="button" onclick="deleteRowByKey(\'' + encodedKey + '\')" class="px-2 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 font-bold text-[11px] cursor-pointer">Hapus</button>' +
+                '</div>' +
+              '</td>'
+            : '') +
+          displayHeaders.map(function (h) {
+            const val = row[h] === undefined || row[h] === null ? '' : String(row[h]);
+            return '<td class="px-3 py-2 whitespace-nowrap max-w-[260px] truncate" title="' + escapeHtml(val) + '">' + escapeHtml(val || '-') + '</td>';
+          }).join('') +
+          '</tr>'
+        );
+      }).join('');
+    }
+
+    // =========================================================================
+    // MODAL TAMBAH / EDIT & HAPUS
+    // =========================================================================
+    function openRowModalByKey(encodedKey) {
+      const keyVal = decodeURIComponent(encodedKey);
+      const schema = getActiveSchema();
+      const keyField = (schema && schema.keyField) || 'id';
+      const found = state.rows.find(function (r) { return String(r[keyField]) === keyVal; });
+      openRowModal(found || null);
+    }
+
+    function openRowModal(rowObj) {
+      const schema = getActiveSchema();
+      if (!schema) return;
+      if (state.activeModule === 'Log_Sinkronisasi') {
+        showToast('info', 'Log sinkronisasi bersifat otomatis (hanya baca).');
+        return;
+      }
+      const keyField = schema.keyField || 'id';
+      state.editingKey = rowObj ? String(rowObj[keyField] || '') : null;
+
+      document.getElementById('rowModalTitle').textContent =
+        (rowObj ? 'Edit Data — ' : 'Tambah Data — ') + schema.label;
+
+      const fieldsWrap = document.getElementById('rowFormFields');
+      const headers = state.headers.length ? state.headers : schema.headers;
+
+      fieldsWrap.innerHTML = headers
+        .filter(function (h) { return !READONLY_FIELDS.has(h); })
+        .map(function (h) {
+          const val = rowObj && rowObj[h] !== undefined && rowObj[h] !== null ? String(rowObj[h]) : '';
+          const isKey = h === keyField;
+          const label = prettifyField(h) + (isKey ? ' (otomatis jika kosong)' : '');
+          const options = SELECT_OPTIONS[h];
+
+          let inputHtml = '';
+          if (options) {
+            inputHtml =
+              '<select name="' + escapeHtml(h) + '" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-teal-500">' +
+              options.map(function (opt) {
+                const selected = val === opt ? ' selected' : '';
+                return '<option value="' + escapeHtml(opt) + '"' + selected + '>' + escapeHtml(opt) + '</option>';
+              }).join('') +
+              '</select>';
+          } else if (DATE_FIELDS.has(h)) {
+            inputHtml =
+              '<input type="date" name="' + escapeHtml(h) + '" value="' + escapeHtml(val.slice(0, 10)) + '" ' +
+              'class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500" />';
+          } else if (NUMERIC_FIELDS.has(h)) {
+            inputHtml =
+              '<input type="number" step="any" name="' + escapeHtml(h) + '" value="' + escapeHtml(val) + '" ' +
+              'class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500" />';
+          } else if (h === 'detail_json' || h === 'alamat' || h === 'caption' || h === 'keterangan' || h === 'catatan') {
+            inputHtml =
+              '<textarea name="' + escapeHtml(h) + '" rows="2" class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500">' +
+              escapeHtml(val) + '</textarea>';
+          } else {
+            const disabledAttr = isKey && rowObj ? ' readonly' : '';
+            const extraCls = isKey && rowObj ? ' bg-slate-100 text-slate-500' : '';
+            inputHtml =
+              '<input type="text" name="' + escapeHtml(h) + '" value="' + escapeHtml(val) + '"' + disabledAttr + ' ' +
+              'class="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs focus:outline-none focus:ring-2 focus:ring-teal-500' + extraCls + '" />';
+          }
+
+          return (
+            '<div class="' + (h === 'nama_menu' || h === 'alamat' || h === 'detail_json' ? 'sm:col-span-2' : '') + '">' +
+              '<label class="block text-[11px] font-bold text-slate-700 mb-1">' + escapeHtml(label) + '</label>' +
+              inputHtml +
+            '</div>'
+          );
+        }).join('');
+
+      document.getElementById('rowModal').classList.remove('hidden');
+    }
+
+    function closeRowModal() {
+      document.getElementById('rowModal').classList.add('hidden');
+      state.editingKey = null;
+    }
+
+    async function submitRowForm(e) {
+      e.preventDefault();
+      if (state.activeModule === 'Form_SOP') {
+        const ok = await askConfirm('Konfirmasi SOP', NOTIF.SOP_CONFIRM, 'Simpan SOP');
+        if (!ok) return;
+      }
+
+      const form = document.getElementById('rowForm');
+      const formData = new FormData(form);
+      const payload = {};
+      formData.forEach(function (v, k) {
+        if (NUMERIC_FIELDS.has(k) && v !== '') {
+          payload[k] = Number(v);
+        } else {
+          payload[k] = String(v);
+        }
+      });
+
+      const saveBtn = document.getElementById('btnSaveRow');
+      saveBtn.disabled = true;
+      const isProfileOrMenu = state.activeModule === 'Profil_SPPG' || state.activeModule === 'Master_Menu';
+      showToast('info', isProfileOrMenu ? NOTIF.SAVING : 'Menyimpan data...', 0);
+
+      google.script.run
+        .withSuccessHandler(function (res) {
+          saveBtn.disabled = false;
+          closeRowModal();
+          state.counts = res.counts || state.counts;
+          updateHeaderStatus();
+          renderTabs();
+          if (state.activeModule === 'Form_SOP') {
+            showToast('success', NOTIF.SOP_OK);
+          } else if (isProfileOrMenu) {
+            showToast('success', NOTIF.PROFILE_OK);
+          } else {
+            showToast('success', NOTIF.OPERATIONAL_OK);
+          }
+          loadActiveSheet();
+        })
+        .withFailureHandler(function (err) {
+          saveBtn.disabled = false;
+          showToast('error', isProfileOrMenu ? NOTIF.PROFILE_FAIL : NOTIF.NETWORK_ERR, 6000);
+          console.error(err);
+        })
+        .apiSaveRow(state.activeModule, payload);
+    }
+
+    async function deleteRowByKey(encodedKey) {
+      const keyVal = decodeURIComponent(encodedKey);
+      const ok = await askConfirm(
+        'Hapus Baris Data?',
+        'Data dengan ID "' + keyVal + '" akan dihapus permanen dari Google Sheets.',
+        'Hapus'
+      );
+      if (!ok) return;
+
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (!res.ok) {
+            showToast('error', res.error || NOTIF.NETWORK_ERR);
+            return;
+          }
+          state.counts = res.counts || state.counts;
+          updateHeaderStatus();
+          renderTabs();
+          showToast('success', 'Baris data telah dihapus.');
+          loadActiveSheet();
+        })
+        .withFailureHandler(function () {
+          showToast('error', NOTIF.NETWORK_ERR);
+        })
+        .apiDeleteRow(state.activeModule, keyVal);
+    }
+
+    // =========================================================================
+    // EKSPOR CSV
+    // =========================================================================
+    function exportActiveCsv() {
+      google.script.run
+        .withSuccessHandler(function (res) {
+          const blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8;' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = res.filename || (state.activeModule + '.csv');
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(url);
+          showToast('success', 'CSV ' + res.filename + ' berhasil diunduh.');
+        })
+        .withFailureHandler(function () {
+          showToast('error', NOTIF.NETWORK_ERR);
+        })
+        .apiExportSheetCsv(state.activeModule);
+    }
+
+    document.addEventListener('DOMContentLoaded', initApp);
+  </script>
+</body>
+</html>

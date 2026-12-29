@@ -1,0 +1,113 @@
+@import "tailwindcss";
+
+@layer base {
+  html, body {
+    overflow-x: clip;
+  }
+}
+
+/* Fix html2canvas FontMetrics baseline calculation under Tailwind v4 Preflight (img { display: block })
+   so exported PDF/PNG text never shifts downward onto cell bottom borders. */
+body > div[style*="visibility: hidden"] > img[width="1"][height="1"] {
+  display: inline !important;
+  vertical-align: baseline !important;
+}
+
+@layer utilities {
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+
+  @media print {
+    /* Set page margins and colors */
+    @page {
+      size: auto;
+      margin: 7mm 8mm;
+    }
+
+    /* Force uniform Arial typography, background colors, and exact print rendering */
+    html, body, body * {
+      font-family: Arial, Helvetica, sans-serif !important;
+    }
+
+    html, body {
+      background-color: #ffffff !important;
+      color: #000000 !important;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+      margin: 0 !important;
+      padding: 0 !important;
+      width: 100% !important;
+      height: auto !important;
+      overflow: visible !important;
+    }
+
+    /* Hide non-printable interface controls */
+    .no-print,
+    header,
+    footer,
+    nav,
+    aside,
+    button:not(.print-keep),
+    .sidebar,
+    .tab-bar,
+    input[type="file"] {
+      display: none !important;
+    }
+
+    .print\:block {
+      display: block !important;
+    }
+
+    /* Make printable area crisp, scalable, and centered */
+    .printable-area,
+    .print-container,
+    [id^="print-area-"] {
+      display: block !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      margin: 0 auto !important;
+      padding: 0 !important;
+      border: none !important;
+      box-shadow: none !important;
+      background: #ffffff !important;
+      box-sizing: border-box !important;
+    }
+
+    table {
+      width: 100% !important;
+      border-collapse: collapse !important;
+      page-break-inside: auto;
+    }
+
+    tr {
+      page-break-inside: avoid;
+      page-break-after: auto;
+    }
+
+    thead {
+      display: table-header-group;
+    }
+
+    tfoot {
+      display: table-footer-group;
+    }
+
+    th, td {
+      word-wrap: break-word !important;
+    }
+
+    input, select, textarea {
+      border: none !important;
+      background: transparent !important;
+      box-shadow: none !important;
+      outline: none !important;
+    }
+  }
+}
+
+

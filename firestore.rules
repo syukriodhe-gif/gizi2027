@@ -1,0 +1,430 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Global Auth & Validation Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function authEmailLower() {
+      return isSignedIn() && ('email' in request.auth.token) && request.auth.token.email is string
+        ? request.auth.token.email.lower()
+        : '';
+    }
+
+    function isVerifiedAuth() {
+      return isSignedIn()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && ('email_verified' in request.auth.token)
+        && request.auth.token.email_verified == true;
+    }
+
+    // Allows Google Sign-In tenants (including Google accounts linked to external domains) to self-register as pending USER
+    function isGoogleOrVerifiedAuth() {
+      return isSignedIn()
+        && ('email' in request.auth.token)
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0
+        && (
+          (('email_verified' in request.auth.token) && request.auth.token.email_verified == true)
+          || (
+            ('firebase' in request.auth.token)
+            && ('sign_in_provider' in request.auth.token.firebase)
+            && request.auth.token.firebase.sign_in_provider == 'google.com'
+          )
+        );
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isMainAdminToken() {
+      return isVerifiedAuth()
+        && authEmailLower() in [
+          'syukriyusuf82@gmail.com',
+          'sukriyusuf82@gmail.com',
+          'syukriyusuf00@gmail.com'
+        ];
+    }
+
+    function isAdmin() {
+      return isMainAdminToken()
+        || (
+          isGoogleOrVerifiedAuth()
+          && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+          && ('peran' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.peran == 'ADMIN'
+          && ('approvedAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvedAt is string
+          && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvedAt >= '2026-11-24T11:38:00.000Z'
+          && (
+            !('statusPersetujuan' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.statusPersetujuan == 'aktif'
+          )
+        );
+    }
+
+    function siblingDocData(docId) {
+      return get(/databases/$(database)/documents/users/$(docId)).data;
+    }
+
+    // Allows verified self-promotion/migration ONLY if Admin already approved a matching email-linked doc for the exact same verified email
+    function hasApprovedEmailDocMigration(data) {
+      return isGoogleOrVerifiedAuth()
+        && ('migratedFromDocId' in data)
+        && data.migratedFromDocId is string
+        && data.migratedFromDocId.matches('^(email_acc|sheet_user|custom_user|device_user)_[a-z0-9_]+$')
+        && exists(/databases/$(database)/documents/users/$(data.migratedFromDocId))
+        && ('email' in siblingDocData(data.migratedFromDocId))
+        && siblingDocData(data.migratedFromDocId).email is string
+        && siblingDocData(data.migratedFromDocId).email.lower() == authEmailLower()
+        && ('statusPersetujuan' in siblingDocData(data.migratedFromDocId))
+        && siblingDocData(data.migratedFromDocId).statusPersetujuan == 'aktif'
+        && ('approvedAt' in siblingDocData(data.migratedFromDocId))
+        && siblingDocData(data.migratedFromDocId).approvedAt is string
+        && siblingDocData(data.migratedFromDocId).approvedAt >= '2026-11-24T11:38:00.000Z'
+        && ('approvedAt' in data)
+        && data.approvedAt == siblingDocData(data.migratedFromDocId).approvedAt
+        && (
+          (!('mulaiPada' in siblingDocData(data.migratedFromDocId)) || siblingDocData(data.migratedFromDocId).mulaiPada == null || siblingDocData(data.migratedFromDocId).mulaiPada == '')
+            ? (!('mulaiPada' in data) || data.mulaiPada == null || data.mulaiPada == '')
+            : (('mulaiPada' in data) && data.mulaiPada == siblingDocData(data.migratedFromDocId).mulaiPada)
+        )
+        && (
+          (!('berakhirPada' in siblingDocData(data.migratedFromDocId)) || siblingDocData(data.migratedFromDocId).berakhirPada == null || siblingDocData(data.migratedFromDocId).berakhirPada == '')
+            ? (!('berakhirPada' in data) || data.berakhirPada == null || data.berakhirPada == '')
+            : (('berakhirPada' in data) && data.berakhirPada == siblingDocData(data.migratedFromDocId).berakhirPada)
+        );
+    }
+
+    // 3. Strict User Self-Create & Self-Update Validators (Explicit static checks — zero runtime evaluation traps)
+    function isValidUserFieldBounds(data) {
+      return ('email' in data) && data.email is string && data.email.size() > 0 && data.email.size() <= 256
+        && (!('namaLengkap' in data) || data.namaLengkap == null || (data.namaLengkap is string && data.namaLengkap.size() <= 160))
+        && (!('profesi' in data) || data.profesi == null || (data.profesi is string && data.profesi.size() <= 120))
+        && (!('namaSPPG' in data) || data.namaSPPG == null || (data.namaSPPG is string && data.namaSPPG.size() <= 160))
+        && (!('noHp' in data) || data.noHp == null || (data.noHp is string && data.noHp.size() <= 40))
+        && (!('mulaiPada' in data) || data.mulaiPada == null || (data.mulaiPada is string && data.mulaiPada.size() <= 32))
+        && (!('berakhirPada' in data) || data.berakhirPada == null || (data.berakhirPada is string && data.berakhirPada.size() <= 32))
+        && (!('keterangan' in data) || data.keterangan == null || (data.keterangan is string && data.keterangan.size() <= 300))
+        && (!('approvedAt' in data) || data.approvedAt == null || (data.approvedAt is string && data.approvedAt.size() <= 64))
+        && (!('revokedAllAt' in data) || data.revokedAllAt == null || (data.revokedAllAt is string && data.revokedAllAt.size() <= 64))
+        && (!('migratedFromDocId' in data) || data.migratedFromDocId == null || (data.migratedFromDocId is string && data.migratedFromDocId.size() <= 128))
+        && (!('sumber' in data) || data.sumber == null || (data.sumber is string && data.sumber.size() <= 64))
+        && (!('lastDeviceId' in data) || data.lastDeviceId == null || (data.lastDeviceId is string && data.lastDeviceId.size() <= 64))
+        && (!('lastDeviceLabel' in data) || data.lastDeviceLabel == null || (data.lastDeviceLabel is string && data.lastDeviceLabel.size() <= 160))
+        && (!('loginCount' in data) || (data.loginCount is number && data.loginCount >= 0 && data.loginCount <= 1000000));
+    }
+
+    function isValidUserSelfCreate(userId, data) {
+      return isGoogleOrVerifiedAuth()
+        && isValidId(userId)
+        && isValidUserFieldBounds(data)
+        && ('uid' in data) && data.uid == userId
+        && data.email.lower() == authEmailLower()
+        && ('peran' in data)
+        && ('statusPersetujuan' in data)
+        && (
+          (
+            data.peran == 'USER'
+            && data.statusPersetujuan in ['aktif', 'menunggu']
+            && (!('mulaiPada' in data) || data.mulaiPada == null || data.mulaiPada == '')
+            && (!('berakhirPada' in data) || data.berakhirPada == null || data.berakhirPada == '')
+            && (!('approvedAt' in data) || data.approvedAt == null || (data.approvedAt is string && data.approvedAt.size() <= 64))
+            && (!('keterangan' in data) || data.keterangan == null || (data.keterangan is string && data.keterangan.size() <= 300))
+          )
+          || (
+            data.statusPersetujuan == 'aktif'
+            && hasApprovedEmailDocMigration(data)
+            && (
+              data.peran == 'USER'
+              || (('peran' in siblingDocData(data.migratedFromDocId)) && data.peran == siblingDocData(data.migratedFromDocId).peran && data.peran in ['USER', 'ADMIN'])
+            )
+          )
+        );
+    }
+
+    function isSelfActivatingOwnUser(next) {
+      return ('statusPersetujuan' in next)
+        && next.statusPersetujuan == 'aktif'
+        && ('peran' in next)
+        && next.peran == 'USER';
+    }
+
+    function isSelfPromotingFromSibling(next, prev) {
+      return ('statusPersetujuan' in next)
+        && next.statusPersetujuan == 'aktif'
+        && (!('statusPersetujuan' in prev) || prev.statusPersetujuan == null || prev.statusPersetujuan == '' || prev.statusPersetujuan == 'menunggu' || prev.statusPersetujuan == 'pending')
+        && hasApprovedEmailDocMigration(next);
+    }
+
+    function isSafeSelfRoleTransition(next, prev) {
+      return isSelfPromotingFromSibling(next, prev)
+        ? (('peran' in next) && (
+            next.peran == 'USER'
+            || next.peran == prev.peran
+            || (('peran' in siblingDocData(next.migratedFromDocId)) && next.peran == siblingDocData(next.migratedFromDocId).peran && next.peran in ['USER', 'ADMIN'])
+          ))
+        : (
+          (!('peran' in prev) || prev.peran == null || prev.peran == '')
+            ? (('peran' in next) && next.peran == 'USER')
+            : (('peran' in next) && (next.peran == prev.peran || next.peran == 'USER'))
+        );
+    }
+
+    function isSafeSelfStatusTransition(next, prev) {
+      return isSelfPromotingFromSibling(next, prev)
+        || isSelfActivatingOwnUser(next)
+        || (
+          (!('statusPersetujuan' in prev) || prev.statusPersetujuan == null || prev.statusPersetujuan == '' || prev.statusPersetujuan == 'pending')
+            ? (('statusPersetujuan' in next) && next.statusPersetujuan in ['aktif', 'menunggu'])
+            : (('statusPersetujuan' in next) && next.statusPersetujuan == prev.statusPersetujuan)
+        );
+    }
+
+    function isMulaiPadaUnchanged(next, prev) {
+      return (isSelfPromotingFromSibling(next, prev) || isSelfActivatingOwnUser(next))
+        ? (!('mulaiPada' in next) || next.mulaiPada == null || (next.mulaiPada is string && next.mulaiPada.size() <= 32))
+        : (
+          (!('mulaiPada' in prev) || prev.mulaiPada == null || prev.mulaiPada == '')
+            ? (!('mulaiPada' in next) || next.mulaiPada == null || next.mulaiPada == '')
+            : (('mulaiPada' in next) && next.mulaiPada == prev.mulaiPada)
+        );
+    }
+
+    function isBerakhirPadaUnchanged(next, prev) {
+      return (isSelfPromotingFromSibling(next, prev) || isSelfActivatingOwnUser(next))
+        ? (!('berakhirPada' in next) || next.berakhirPada == null || (next.berakhirPada is string && next.berakhirPada.size() <= 32))
+        : (
+          (!('berakhirPada' in prev) || prev.berakhirPada == null || prev.berakhirPada == '')
+            ? (!('berakhirPada' in next) || next.berakhirPada == null || next.berakhirPada == '')
+            : (('berakhirPada' in next) && next.berakhirPada == prev.berakhirPada)
+        );
+    }
+
+    function isApprovedAtSafe(next, prev) {
+      return (isSelfPromotingFromSibling(next, prev) || isSelfActivatingOwnUser(next))
+        ? (!('approvedAt' in next) || next.approvedAt == null || (next.approvedAt is string && next.approvedAt.size() <= 64))
+        : (
+          (!('approvedAt' in prev) || prev.approvedAt == null || prev.approvedAt == '')
+            ? (!('approvedAt' in next) || next.approvedAt == null || next.approvedAt == '')
+            : (('approvedAt' in next) && next.approvedAt == prev.approvedAt)
+        );
+    }
+
+    function isKeteranganUnchanged(next, prev) {
+      return (isSelfPromotingFromSibling(next, prev) || isSelfActivatingOwnUser(next))
+        ? (!('keterangan' in next) || next.keterangan == null || (next.keterangan is string && next.keterangan.size() <= 300))
+        : (
+          (!('keterangan' in prev) || prev.keterangan == null || prev.keterangan == '')
+            ? (!('keterangan' in next) || next.keterangan == null || (next.keterangan is string && next.keterangan.size() <= 300))
+            : (('keterangan' in next) && next.keterangan == prev.keterangan)
+        );
+    }
+
+    function isValidUserSelfUpdate(userId, next, prev) {
+      return isGoogleOrVerifiedAuth()
+        && isValidId(userId)
+        && isValidUserFieldBounds(next)
+        && ('uid' in next) && next.uid == userId
+        && next.email.lower() == authEmailLower()
+        && (!('email' in prev) || prev.email == null || prev.email == '' || next.email.lower() == prev.email.lower())
+        && isSafeSelfRoleTransition(next, prev)
+        && isSafeSelfStatusTransition(next, prev)
+        && isMulaiPadaUnchanged(next, prev)
+        && isBerakhirPadaUnchanged(next, prev)
+        && isApprovedAtSafe(next, prev)
+        && isKeteranganUnchanged(next, prev);
+    }
+
+    // 4. Device Telemetry Payload Validator
+    function isValidDevicePayload(deviceId, data) {
+      return isValidId(deviceId)
+        && data.keys().hasAll(['deviceId', 'deviceType', 'osName', 'browserName', 'sessionState', 'lastSeenAt'])
+        && data.keys().hasOnly([
+          'deviceId', 'deviceType', 'deviceModel', 'osName', 'browserName',
+          'screenResolution', 'viewportSize', 'language', 'timezone', 'ipAddress',
+          'userAgent', 'sessionState', 'userUid', 'userEmail', 'userName',
+          'namaSPPG', 'peran', 'statusPersetujuan', 'isOnline', 'firstSeenAt',
+          'lastSeenAt', 'updatedAt'
+        ])
+        && data.deviceId == deviceId
+        && data.deviceId is string && data.deviceId.size() <= 64
+        && data.deviceType is string && data.deviceType in ['Mobile', 'Tablet', 'Desktop / Laptop']
+        && data.osName is string && data.osName.size() <= 80
+        && data.browserName is string && data.browserName.size() <= 80
+        && data.sessionState is string && data.sessionState in ['guest', 'registering', 'active', 'demo']
+        && data.lastSeenAt is string && data.lastSeenAt.size() <= 64
+        && (!('deviceModel' in data) || data.deviceModel == null || (data.deviceModel is string && data.deviceModel.size() <= 100))
+        && (!('screenResolution' in data) || data.screenResolution == null || (data.screenResolution is string && data.screenResolution.size() <= 40))
+        && (!('viewportSize' in data) || data.viewportSize == null || (data.viewportSize is string && data.viewportSize.size() <= 40))
+        && (!('language' in data) || data.language == null || (data.language is string && data.language.size() <= 32))
+        && (!('timezone' in data) || data.timezone == null || (data.timezone is string && data.timezone.size() <= 80))
+        && (!('ipAddress' in data) || data.ipAddress == null || (data.ipAddress is string && data.ipAddress.size() <= 64))
+        && (!('userAgent' in data) || data.userAgent == null || (data.userAgent is string && data.userAgent.size() <= 320))
+        && (!('userUid' in data) || data.userUid == null || (data.userUid is string && data.userUid.size() <= 128))
+        && (!('userEmail' in data) || data.userEmail == null || (data.userEmail is string && data.userEmail.size() <= 256))
+        && (!('userName' in data) || data.userName == null || (data.userName is string && data.userName.size() <= 160))
+        && (!('namaSPPG' in data) || data.namaSPPG == null || (data.namaSPPG is string && data.namaSPPG.size() <= 160))
+        && (!('peran' in data) || data.peran == null || (data.peran is string && data.peran.size() <= 32))
+        && (!('statusPersetujuan' in data) || data.statusPersetujuan == null || (data.statusPersetujuan is string && data.statusPersetujuan.size() <= 32))
+        && (!('isOnline' in data) || data.isOnline is bool)
+        && (!('firstSeenAt' in data) || data.firstSeenAt == null || (data.firstSeenAt is string && data.firstSeenAt.size() <= 64));
+    }
+
+    // 4b. Partitioned Workspace Payload Validator (per-panel & per-date storage)
+    function isValidWorkspacePartition(userId, partitionId, data) {
+      return isValidId(userId)
+        && isValidId(partitionId)
+        && data.keys().hasAll(['userId', 'partitionId', 'panel', 'kind', 'data', 'updatedAt'])
+        && data.keys().hasOnly([
+          'userId', 'partitionId', 'panel', 'kind', 'dateKey',
+          'data', 'txId', 'txRevision', 'writerId', 'updatedAt'
+        ])
+        && data.userId is string && data.userId == userId
+        && data.partitionId is string && data.partitionId == partitionId
+        && data.panel is string && data.panel in ['sppg', 'penerima', 'menu', 'foodcost', 'ikss', 'sop', 'nota', 'gizi', 'arsip']
+        && data.kind is string && data.kind in ['panel_base', 'panel_date', 'panel_item', 'chunk']
+        && (!('dateKey' in data) || data.dateKey == null || (data.dateKey is string && data.dateKey.size() <= 16))
+        && data.data is string && data.data.size() <= 950000
+        && (!('txId' in data) || data.txId == null || (data.txId is string && data.txId.size() <= 64))
+        && (!('txRevision' in data) || (data.txRevision is number && data.txRevision >= 0 && data.txRevision <= 1000000000))
+        && (!('writerId' in data) || data.writerId == null || (data.writerId is string && data.writerId.size() <= 64))
+        && (data.updatedAt is timestamp || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
+    // 4c. User Comments Payload Validator (mirrors CommentEntry in firebase-blueprint.json)
+    function isValidCommentPayload(userId, commentId, data) {
+      return isValidId(userId)
+        && isValidId(commentId)
+        && data.keys().hasAll(['id', 'userId', 'comment', 'createdAt', 'createdAtMs'])
+        && data.keys().hasOnly([
+          'id', 'userId', 'comment', 'authorName', 'authorEmail', 'createdAt', 'createdAtMs'
+        ])
+        && data.id is string && data.id == commentId && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.userId is string && data.userId == userId && data.userId.size() <= 128 && data.userId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.comment is string && data.comment.size() > 0 && data.comment.size() <= 1000
+        && (!('authorName' in data) || data.authorName == null || (data.authorName is string && data.authorName.size() <= 160))
+        && (!('authorEmail' in data) || data.authorEmail == null || (data.authorEmail is string && data.authorEmail.size() <= 256))
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.createdAtMs is int && data.createdAtMs >= 0 && data.createdAtMs <= 9999999999999;
+    }
+
+    // 5. Connectivity Probe
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // 6. Admin Settings & Global Configuration Collections
+    match /configs/app_logo {
+      // Publicly readable so the global app logo appears automatically on the login screen
+      allow get: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /configs/{configId} {
+      // Signed-in users can read sync config doc; only Admin can list or modify admin settings
+      allow get: if isSignedIn() && isValidId(configId);
+      allow list: if isAdmin();
+      allow create, update, delete: if isAdmin() && isValidId(configId);
+    }
+
+    match /global_settings/{settingId} {
+      // Shared nutrition reference settings (e.g. TKPI) readable by app sessions; writable only by Admin
+      allow get: if isValidId(settingId);
+      allow list: if isSignedIn();
+      allow create, update, delete: if isAdmin() && isValidId(settingId);
+    }
+
+    // 7. Real-Time Device Registry (Write heartbeat validated; listing & deletion restricted to Admin)
+    match /devices/{deviceId} {
+      allow get, delete: if isValidId(deviceId) && isAdmin();
+      allow list: if isAdmin();
+      allow create, update: if isValidId(deviceId) && isValidDevicePayload(deviceId, incoming());
+    }
+
+    // 8. User Access Control Records & Isolated Tenant Workspaces
+    match /users/{userId} {
+      // Listing all users is strictly Admin-only (prevents PII harvesting)
+      allow list: if isAdmin();
+      // Evaluate isOwner FIRST so non-admin users never incur or trip on Admin doc lookups
+      allow get: if isValidId(userId) && (
+        isOwner(userId)
+        || isAdmin()
+        || (isGoogleOrVerifiedAuth() && (
+          (resource != null && ('email' in resource.data) && resource.data.email is string && resource.data.email.lower() == authEmailLower())
+          || (resource == null && userId.matches('^(email_acc|sheet_user|custom_user|device_user)_[a-z0-9_]+$'))
+        ))
+      );
+      allow create: if isValidId(userId) && (
+        (isOwner(userId) && isValidUserSelfCreate(userId, incoming()))
+        || isAdmin()
+      );
+      allow update: if isValidId(userId) && (
+        (isOwner(userId) && isValidUserSelfUpdate(userId, incoming(), existing()))
+        || isAdmin()
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      match /states/{stateKey} {
+        allow get: if isValidId(userId) && isValidId(stateKey) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isValidId(userId) && isValidId(stateKey)
+          && (isOwner(userId) || isAdmin())
+          && (!('userId' in incoming()) || incoming().userId == userId)
+          && (!('stateKey' in incoming()) || incoming().stateKey == stateKey)
+          && (!('data' in incoming()) || (incoming().data is string && incoming().data.size() <= 950000));
+        allow delete: if isValidId(userId) && isValidId(stateKey) && (isOwner(userId) || isAdmin());
+      }
+
+      match /partitions/{partitionId} {
+        allow get: if isValidId(userId) && isValidId(partitionId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isValidWorkspacePartition(userId, partitionId, incoming())
+          && (isOwner(userId) || isAdmin());
+        allow delete: if isValidId(userId) && isValidId(partitionId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidId(userId) && isValidId(commentId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(commentId)
+          && isOwner(userId)
+          && isValidCommentPayload(userId, commentId, incoming());
+        allow delete: if isValidId(userId) && isValidId(commentId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /comments/{commentId} {
+        allow get: if isValidId(userId) && isValidId(commentId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId) && isValidId(commentId)
+          && isOwner(userId)
+          && isValidCommentPayload(userId, commentId, incoming());
+        allow delete: if isValidId(userId) && isValidId(commentId) && (isOwner(userId) || isAdmin());
+      }
+
+      match /devices/{deviceId} {
+        allow read, write: if isValidId(userId) && isValidId(deviceId) && (isOwner(userId) || isAdmin());
+      }
+    }
+  }
+}

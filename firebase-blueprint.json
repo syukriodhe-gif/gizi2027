@@ -1,0 +1,500 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Stores user access control profile, login schedule (start/end dates), admin notes, login counts, and RBAC status.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID or pre-registered user document ID."
+        },
+        "email": {
+          "type": "string",
+          "description": "Verified lowercase email address of the user."
+        },
+        "namaLengkap": {
+          "type": "string",
+          "description": "Full name of the user."
+        },
+        "profesi": {
+          "type": "string",
+          "description": "User's profession (e.g. Ahli Gizi / Pengelola SPPG)."
+        },
+        "namaSPPG": {
+          "type": "string",
+          "description": "Name of the SPPG associated with this user."
+        },
+        "noHp": {
+          "type": "string",
+          "description": "User's WhatsApp / Phone number."
+        },
+        "peran": {
+          "type": "string",
+          "enum": ["USER", "ADMIN"],
+          "description": "Role of the user in the multi-tenant system."
+        },
+        "statusPersetujuan": {
+          "type": "string",
+          "enum": ["menunggu", "aktif", "diblokir"],
+          "description": "Admin approval status."
+        },
+        "mulaiPada": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional start login date (YYYY-MM-DD) controlled by Admin."
+        },
+        "berakhirPada": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Optional expiration date (YYYY-MM-DD) controlled by Admin. Empty string means Tanpa Batas (unlimited)."
+        },
+        "keterangan": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Custom admin note displayed to the user on waiting, scheduled, expired, or blocked screens."
+        },
+        "approvedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 UTC timestamp of when Admin last approved or resumed this user's active access."
+        },
+        "revokedAllAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 UTC timestamp when user access was disconnected for mandatory re-approval."
+        },
+        "migratedFromDocId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional verified sibling email-linked document ID from which Admin approval was synchronized."
+        },
+        "loginPertama": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp of the user's first detected login."
+        },
+        "loginTerakhir": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp of the user's most recent login."
+        },
+        "loginCount": {
+          "type": "integer",
+          "description": "Total number of times the user has signed in."
+        },
+        "sumber": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Registration source (Login Google or Spreadsheet)."
+        },
+        "registeredViaSpreadsheet": {
+          "type": "boolean",
+          "description": "Whether the user was registered or synchronized via Google Sheets."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last update timestamp."
+        },
+        "emailVerified": {
+          "type": "boolean",
+          "description": "Whether the user's email address is verified."
+        },
+        "lastDeviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ID of the last device used by this user."
+        },
+        "lastDeviceLabel": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Human-readable label of the user's last active device."
+        }
+      },
+      "required": ["uid", "email", "peran", "statusPersetujuan"]
+    },
+    "AdminConfig": {
+      "title": "AdminConfig",
+      "description": "Stores global admin settings including application logo, Google Spreadsheet link, Apps Script Webhook URL, and global access reset epoch.",
+      "type": "object",
+      "properties": {
+        "sheetUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Linked Google Spreadsheet URL."
+        },
+        "spreadsheetId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Extracted Google Spreadsheet ID."
+        },
+        "gid": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Active tab gid."
+        },
+        "sheetTitle": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Selected sheet tab name."
+        },
+        "spreadsheetTitle": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Title of the linked spreadsheet."
+        },
+        "webhookUrl": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Google Apps Script Web App webhook URL for automatic summary and database push."
+        },
+        "autoWebhookEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic webhook pushes run on login and Admin status updates."
+        },
+        "logoUrl": {
+          "type": "string",
+          "description": "Global application logo URL propagated to login screen and tenant dashboards."
+        },
+        "accessResetAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 UTC cutoff timestamp requiring re-approval for users approved prior to this time."
+        },
+        "resetAllActiveUsers20261124At": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "One-time migration completion timestamp for disconnecting legacy active accounts."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Last configuration update timestamp."
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Active backup database provider (server_vault or github)."
+        },
+        "autoFailoverOnQuota": {
+          "type": "boolean",
+          "description": "Whether writes fail over automatically to backup storage on primary quota limits."
+        },
+        "autoBackfillPrimary": {
+          "type": "boolean",
+          "description": "Whether backup records automatically backfill primary storage once quota recovers."
+        },
+        "alwaysMirrorOnWrite": {
+          "type": "boolean",
+          "description": "Whether dual-write mirroring runs proactively on every save."
+        },
+        "payloadWarnKb": {
+          "type": "integer",
+          "description": "Document size warning threshold in kilobytes."
+        },
+        "githubRepo": {
+          "type": "string",
+          "maxLength": 200,
+          "description": "Non-secret target GitHub repository slug (owner/repo) for backup vault."
+        },
+        "githubBranch": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Target GitHub branch for backup vault."
+        },
+        "githubPath": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Base folder path inside GitHub repository for partitioned backup files."
+        },
+        "updatedBy": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Admin email or UID who last updated backup configuration."
+        }
+      }
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Tracks each connected device automatically in real time for Admin Panel visibility.",
+      "type": "object",
+      "properties": {
+        "deviceId": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique persistent device identifier."
+        },
+        "deviceType": {
+          "type": "string",
+          "enum": ["Mobile", "Tablet", "Desktop / Laptop"],
+          "description": "Form factor of the connected device."
+        },
+        "deviceModel": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Detected hardware or platform model."
+        },
+        "osName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Operating system name and version."
+        },
+        "browserName": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Browser name and major version."
+        },
+        "screenResolution": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Screen width x height."
+        },
+        "viewportSize": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Browser viewport width x height."
+        },
+        "language": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Browser language locale."
+        },
+        "timezone": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Device IANA timezone."
+        },
+        "ipAddress": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Network IP address observed by the server."
+        },
+        "userAgent": {
+          "type": "string",
+          "maxLength": 320,
+          "description": "Trimmed browser User-Agent string."
+        },
+        "sessionState": {
+          "type": "string",
+          "enum": ["guest", "registering", "active", "demo"],
+          "description": "Current session state of the device."
+        },
+        "userUid": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Associated user UID if signed in or registering."
+        },
+        "userEmail": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Associated user email if signed in or registering."
+        },
+        "userName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Associated user full name."
+        },
+        "namaSPPG": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Associated SPPG name."
+        },
+        "peran": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Role of the user on this device."
+        },
+        "statusPersetujuan": {
+          "type": "string",
+          "maxLength": 32,
+          "description": "Approval status of the user on this device."
+        },
+        "isOnline": {
+          "type": "boolean",
+          "description": "Whether the device is currently active."
+        },
+        "firstSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "First time this device accessed the application."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Most recent heartbeat timestamp."
+        }
+      },
+      "required": ["deviceId", "deviceType", "osName", "browserName", "sessionState", "lastSeenAt"]
+    },
+    "AppState": {
+      "title": "AppState",
+      "description": "Stores a specific slice of the user's isolated application workspace state.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "The user ID this state belongs to."
+        },
+        "stateKey": {
+          "type": "string",
+          "description": "The key identifier of the state slice (e.g., profile, sekolah, tigab, harianPM, menu, foodCost, foodCostExtras, notaData, tkpi, kopConfig, ikssData, sopData)."
+        },
+        "data": {
+          "type": "string",
+          "description": "The JSON-stringified state data value."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when this state slice was last updated."
+        }
+      },
+      "required": ["userId", "stateKey", "data", "updatedAt"]
+    },
+    "WorkspacePartition": {
+      "title": "WorkspacePartition",
+      "description": "Stores an isolated feature-panel and/or per-date workspace partition to avoid 1MB document limits and minimize daily write units.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "The user ID this partition belongs to."
+        },
+        "partitionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic partition identifier (e.g. panel_sppg or pdate_2026-12-14__foodcost)."
+        },
+        "panel": {
+          "type": "string",
+          "enum": ["sppg", "penerima", "menu", "foodcost", "ikss", "sop", "nota", "gizi", "arsip"],
+          "description": "Feature panel namespace owning this partition."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["panel_base", "panel_date", "panel_item", "chunk"],
+          "description": "Partition granularity type."
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "Optional ISO date string (YYYY-MM-DD) for per-date partitions."
+        },
+        "data": {
+          "type": "string",
+          "maxLength": 950000,
+          "description": "JSON-stringified partition payload."
+        },
+        "txId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Atomic transaction identifier."
+        },
+        "txRevision": {
+          "type": "integer",
+          "description": "Monotonic transaction revision number."
+        },
+        "writerId": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Session tab writer identifier."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp when this partition was last updated."
+        }
+      },
+      "required": ["userId", "partitionId", "panel", "kind", "data", "updatedAt"]
+    },
+    "CommentEntry": {
+      "title": "CommentEntry",
+      "description": "Stores user-submitted comments isolated per authenticated user account.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique comment document identifier."
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "comment": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Plain-text comment content."
+        },
+        "authorName": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Optional display name of the author."
+        },
+        "authorEmail": {
+          "type": "string",
+          "maxLength": 256,
+          "description": "Optional email address of the author."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "maxLength": 64,
+          "description": "ISO-8601 UTC creation timestamp."
+        },
+        "createdAtMs": {
+          "type": "integer",
+          "description": "Unix epoch milliseconds used for descending sorting."
+        }
+      },
+      "required": ["id", "userId", "comment", "createdAt", "createdAtMs"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserProfile",
+      "description": "User access control and approval record managed by Admin Panel."
+    },
+    "/users/{userId}/states/{stateKey}": {
+      "schema": "AppState",
+      "description": "Legacy per-tenant application workspace state slices."
+    },
+    "/users/{userId}/partitions/{partitionId}": {
+      "schema": "WorkspacePartition",
+      "description": "Feature-panel and per-input-date partitioned tenant workspace documents."
+    },
+    "/users/{userId}/comments/{commentId}": {
+      "schema": "CommentEntry",
+      "description": "User-submitted comments scoped to the authenticated owner."
+    },
+    "/users/{userId}/devices/{deviceId}": {
+      "schema": "DeviceSession",
+      "description": "Sub-collection tracking devices linked to a specific user."
+    },
+    "/devices/{deviceId}": {
+      "schema": "DeviceSession",
+      "description": "Top-level real-time device registry readable by Admin Panel."
+    },
+    "/configs/{configId}": {
+      "schema": "AdminConfig",
+      "description": "Admin global configuration documents (app_logo, user_sheet_sync, admin_settings)."
+    },
+    "/global_settings/{settingId}": {
+      "schema": "AdminConfig",
+      "description": "Shared reference configuration documents managed by Admin (e.g. tkpi)."
+    }
+  }
+}

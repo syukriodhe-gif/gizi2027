@@ -1,0 +1,2076 @@
+/**
+ * Server-side Neon PostgreSQL helper for SISPERMBG.
+ *
+ * Capabilities:
+ * - Reads DATABASE_URL exclusively from server-side process.env (never VITE_*, never hardcoded).
+ * - Automatic idempotent schema bootstrap (ensureNeonSchemaReady) on first read/write.
+ * - Upserts workspace_partitions AND automatically projects structured data into all
+ *   relational module tables (sppg_profiles, penerima_manfaat, master_menu, sandbox_gizi,
+ *   nilai_gizi_food_cost, po_bahan, menu_ikss, form_sop, arsip_dokumen).
+ * - Uses strictly parameterized SQL queries via @neondatabase/serverless.
+ * - Never logs connection strings or credentials.
+ */
+
+import crypto from "crypto";
+import { neon } from "@neondatabase/serverless";
+
+export const NEON_PROJECT_ID = "wild-fire-71554066";
+export const NEON_BRANCHES_URL = `https://console.neon.tech/app/projects/${NEON_PROJECT_ID}/branches`;
+
+const ALLOWED_PANELS = new Set([
+  "sppg",
+  "penerima",
+  "menu",
+  "foodcost",
+  "ikss",
+  "sop",
+  "nota",
+  "gizi",
+  "arsip",
+]);
+
+const ALLOWED_KINDS = new Set([
+  "panel_base",
+  "panel_date",
+  "panel_item",
+  "chunk",
+]);
+
+const USER_DATA_TABLES = [
+  "workspace_partitions",
+  "sppg_profiles",
+  "penerima_manfaat",
+  "master_menu",
+  "sandbox_gizi",
+  "nilai_gizi_food_cost",
+  "po_bahan",
+  "menu_ikss",
+  "form_sop",
+  "arsip_dokumen",
+  "comments",
+] as const;
+
+const ALL_SCHEMA_TABLES = [
+  "users",
+  ...USER_DATA_TABLES,
+  "rujukan_juknis_2025",
+] as const;
+
+const ALLOWED_PM_UNIT = new Set(["sekolah", "tiga_b", "tenaga", "sampel"]);
+const ALLOWED_PM_KAT = new Set([
+  "tk_paud_lb",
+  "sd_mi_slb",
+  "smp_mts_smplb",
+  "sma_smk_ma",
+  "pendidik",
+  "tenaga_kependidikan",
+  "posyandu_3b",
+  "sampel",
+]);
+const ALLOWED_DIET_TYPES = new Set(["Standar", "Alergi", "Kering", "MP-ASI"]);
+const ALLOWED_FC_TYPES = new Set([
+  "Basah",
+  "Alergi",
+  "Kering",
+  "MP-ASI",
+  "3B-Basah",
+  "3B-Alergi",
+  "3B-Kering",
+]);
+const ALLOWED_FC_FORMULAS = new Set(["kg", "potong", "ekor", "buah", "butir"]);
+const ALLOWED_SOP_SUBTABS = new Set([
+  "organoleptik",
+  "pemorsian",
+  "sampel",
+  "penyimpanan",
+  "suhu_masak",
+  "pendinginan",
+  "suhu_ompreng",
+]);
+
+const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_PARTITION_BYTES = 950_000;
+const MAX_COMMENT_LENGTH = 1000;
+const MAX_RELATIONAL_ROWS_PER_SYNC = 450;
+
+// In-memory auto-bootstrap & mirror telemetry state
+let schemaReadyForUrl = "";
+let schemaBootstrapInFlight: Promise<boolean> | null = null;
+let lastNeonMirrorAtIso = "";
+let lastNeonMirrorOk: boolean | null = null;
+let lastNeonMirrorError = "";
+let lastNeonMirrorCount = 0;
+
+const NEON_ENV_CANDIDATES = [
+  "DATABASE_URL",
+  "POSTGRES_URL",
+  "NEON_DATABASE_URL",
+  "DATABASE_URL_UNPOOLED",
+  "POSTGRES_URL_NON_POOLING",
+] as const;
+
+export interface NeonConnectionInfo {
+  configured: boolean;
+  validFormat: boolean;
+  sourceEnv: string | null;
+  host: string | null;
+  isPooled: boolean;
+  hasSslMode: boolean;
+  diagnosticCode:
+    | "ok"
+    | "missing_env"
+    | "https_console_url"
+    | "placeholder_value"
+    | "invalid_format";
+  diagnosticMessage: string | null;
+}
+
+function cleanRawConnectionString(raw: string): string {
+  return String(raw || "")
+    .trim()
+    .replace(/^psql\s+/i, "")
+    .replace(/^['"]|['"]$/g, "")
+    .trim();
+}
+
+export function inspectNeonConnection(): NeonConnectionInfo & {
+  normalizedUrl: string | null;
+} {
+  for (const envName of NEON_ENV_CANDIDATES) {
+    const raw = cleanRawConnectionString(process.env[envName] || "");
+    if (!raw) continue;
+
+    if (/^https?:\/\//i.test(raw)) {
+      return {
+        configured: true,
+        validFormat: false,
+        sourceEnv: envName,
+        host: null,
+        isPooled: false,
+        hasSslMode: false,
+        normalizedUrl: null,
+        diagnosticCode: "https_console_url",
+        diagnosticMessage: `Variabel ${envName} berisi URL web (http/https). Salin string koneksi PostgreSQL berawalan postgresql:// dari tombol Connect di Neon Console.`,
+      };
+    }
+
+    if (/(USER:PASSWORD|YOUR_PASSWORD|YOUR_HOST|<password>|\[password\]|\[your-password\]|ISI_DISINI|REPLACE_ME)/i.test(raw)) {
+      return {
+        configured: true,
+        validFormat: false,
+        sourceEnv: envName,
+        host: null,
+        isPooled: false,
+        hasSslMode: false,
+        normalizedUrl: null,
+        diagnosticCode: "placeholder_value",
+        diagnosticMessage: `Variabel ${envName} masih berisi placeholder. Ganti dengan connection string asli dari Neon Console (tombol Connect).`,
+      };
+    }
+
+    // If user pasted host credentials without postgresql:// scheme, normalize carefully
+    const candidate =
+      !/^postgres(ql)?:\/\//i.test(raw) && raw.includes("@") && raw.includes(".neon.tech")
+        ? `postgresql://${raw}`
+        : raw;
+
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol !== "postgres:" && parsed.protocol !== "postgresql:") {
+        return {
+          configured: true,
+          validFormat: false,
+          sourceEnv: envName,
+          host: null,
+          isPooled: false,
+          hasSslMode: false,
+          normalizedUrl: null,
+          diagnosticCode: "invalid_format",
+          diagnosticMessage: `Format ${envName} tidak valid. Gunakan awalan postgresql:// atau postgres://.`,
+        };
+      }
+      if (!parsed.hostname || !parsed.username) {
+        return {
+          configured: true,
+          validFormat: false,
+          sourceEnv: envName,
+          host: parsed.hostname || null,
+          isPooled: false,
+          hasSslMode: false,
+          normalizedUrl: null,
+          diagnosticCode: "invalid_format",
+          diagnosticMessage: `Format ${envName} tidak lengkap (nama host atau user PostgreSQL kosong).`,
+        };
+      }
+
+      const isNeonHost = parsed.hostname.endsWith(".neon.tech");
+      let hasSslMode = parsed.searchParams.has("sslmode");
+      if (isNeonHost && !hasSslMode) {
+        parsed.searchParams.set("sslmode", "require");
+        hasSslMode = true;
+      }
+
+      return {
+        configured: true,
+        validFormat: true,
+        sourceEnv: envName,
+        host: parsed.hostname,
+        isPooled: parsed.hostname.includes("-pooler"),
+        hasSslMode,
+        normalizedUrl: parsed.toString(),
+        diagnosticCode: "ok",
+        diagnosticMessage: null,
+      };
+    } catch {
+      return {
+        configured: true,
+        validFormat: false,
+        sourceEnv: envName,
+        host: null,
+        isPooled: false,
+        hasSslMode: false,
+        normalizedUrl: null,
+        diagnosticCode: "invalid_format",
+        diagnosticMessage: `Format ${envName} tidak dapat diparse sebagai URL PostgreSQL. Pastikan tidak ada spasi atau tanda kutip berlebih.`,
+      };
+    }
+  }
+
+  return {
+    configured: false,
+    validFormat: false,
+    sourceEnv: null,
+    host: null,
+    isPooled: false,
+    hasSslMode: false,
+    normalizedUrl: null,
+    diagnosticCode: "missing_env",
+    diagnosticMessage:
+      "DATABASE_URL belum dipasang di Environment Variables server (Settings → Secrets di AI Studio atau Environment Variables di Vercel).",
+  };
+}
+
+function isTransientNeonError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err || "")).toLowerCase();
+  return (
+    msg.includes("fetch failed") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnreset") ||
+    msg.includes("enotfound") ||
+    msg.includes("57p01") ||
+    msg.includes("terminating connection") ||
+    msg.includes("compute is starting") ||
+    msg.includes("429") ||
+    msg.includes("503") ||
+    msg.includes("502") ||
+    msg.includes("timeout")
+  );
+}
+
+async function withNeonRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxRetries || !isTransientNeonError(err)) {
+        throw err;
+      }
+      const delayMs = attempt === 0 ? 350 : 900;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr;
+}
+
+// Per-user FIFO write queue to avoid overlapping sync writes & contention
+const neonUserSyncQueues = new Map<string, Promise<unknown>>();
+function enqueueUserNeonTask<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const prev = neonUserSyncQueues.get(userId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(task);
+  neonUserSyncQueues.set(userId, next);
+  next.finally(() => {
+    if (neonUserSyncQueues.get(userId) === next) {
+      neonUserSyncQueues.delete(userId);
+    }
+  });
+  return next;
+}
+
+export function getNeonMirrorTelemetry(): {
+  configured: boolean;
+  autoSchemaReady: boolean;
+  lastMirrorAtIso: string | null;
+  lastMirrorOk: boolean | null;
+  lastMirrorError: string | null;
+  lastMirrorCount: number;
+  connectionInfo: NeonConnectionInfo;
+} {
+  const { normalizedUrl, ...connectionInfo } = inspectNeonConnection();
+  return {
+    configured: Boolean(normalizedUrl),
+    autoSchemaReady: Boolean(normalizedUrl && schemaReadyForUrl === normalizedUrl),
+    lastMirrorAtIso: lastNeonMirrorAtIso || null,
+    lastMirrorOk: lastNeonMirrorOk,
+    lastMirrorError: lastNeonMirrorError || null,
+    lastMirrorCount: lastNeonMirrorCount,
+    connectionInfo,
+  };
+}
+
+export function getNeonDatabaseUrl(): string | null {
+  return inspectNeonConnection().normalizedUrl;
+}
+
+export function isNeonConfigured(): boolean {
+  return Boolean(inspectNeonConnection().normalizedUrl);
+}
+
+function getSqlClient() {
+  const info = inspectNeonConnection();
+  if (!info.normalizedUrl) {
+    throw new Error(
+      info.diagnosticMessage || "DATABASE_URL belum diatur di Secrets server."
+    );
+  }
+  return neon(info.normalizedUrl);
+}
+
+function recordNeonMirrorSuccess(count: number): void {
+  lastNeonMirrorAtIso = new Date().toISOString();
+  lastNeonMirrorOk = true;
+  lastNeonMirrorError = "";
+  lastNeonMirrorCount = count;
+}
+
+function recordNeonMirrorFailure(msg: string): void {
+  lastNeonMirrorAtIso = new Date().toISOString();
+  lastNeonMirrorOk = false;
+  lastNeonMirrorError = String(msg || "Gagal sinkron ke Neon.").slice(0, 220);
+}
+
+function makeSafeId(prefix: string, rawParts: Array<string | number | undefined | null>): string {
+  const base = rawParts
+    .map((p) => String(p ?? "").replace(/[^a-zA-Z0-9_-]/g, "_"))
+    .filter(Boolean)
+    .join("_");
+  const joined = `${prefix}_${base}`;
+  if (joined.length <= 120 && SAFE_ID_PATTERN.test(joined)) return joined;
+  const hash = crypto.createHash("sha1").update(joined).digest("hex").slice(0, 16);
+  const head = prefix.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+  const tail = base.slice(0, 72);
+  return `${head}_${tail}_${hash}`.slice(0, 120);
+}
+
+function clampStr(val: unknown, maxLen: number, fallback = ""): string {
+  if (val === undefined || val === null) return fallback;
+  return String(val).slice(0, maxLen);
+}
+
+function toSafeNum(val: unknown, fallback = 0, min = 0, max = 99_999_999): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function toSafeInt(val: unknown, fallback = 0, min = 0, max = 10_000_000): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function toIsoDateOrNull(val: unknown): string | null {
+  const s = String(val ?? "").trim().slice(0, 10);
+  return ISO_DATE_PATTERN.test(s) ? s : null;
+}
+
+function safeParseObject(raw: unknown): Record<string, any> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, any>;
+  }
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, any>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+const SCHEMA_STATEMENTS: string[] = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id text PRIMARY KEY,
+    email text NOT NULL DEFAULT '',
+    display_name text NOT NULL DEFAULT '',
+    role text NOT NULL DEFAULT 'USER' CHECK (role IN ('USER','ADMIN')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_users_email ON users (email)`,
+  `INSERT INTO users (id, email, display_name, role)
+   VALUES ('legacy_user', '', 'Legacy User', 'USER')
+   ON CONFLICT (id) DO NOTHING`,
+  `CREATE TABLE IF NOT EXISTS workspace_partitions (
+    user_id text NOT NULL,
+    partition_id text NOT NULL,
+    panel text NOT NULL CHECK (panel IN ('sppg','penerima','menu','foodcost','ikss','sop','nota','gizi','arsip')),
+    kind text NOT NULL DEFAULT 'panel_base' CHECK (kind IN ('panel_base','panel_date','panel_item','chunk')),
+    date_key text,
+    data text NOT NULL CHECK (octet_length(data) <= 950000),
+    tx_id text,
+    tx_revision integer NOT NULL DEFAULT 0,
+    writer_id text,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, partition_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_ws_partitions_user_panel ON workspace_partitions (user_id, panel)`,
+  `CREATE TABLE IF NOT EXISTS sppg_profiles (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    id_sppg text NOT NULL DEFAULT '',
+    nama_lembaga text NOT NULL,
+    alamat text NOT NULL DEFAULT '',
+    kab_kota text NOT NULL DEFAULT '',
+    provinsi text NOT NULL DEFAULT '',
+    no_hp_sppi text NOT NULL DEFAULT '',
+    nama_kepala text NOT NULL DEFAULT '',
+    nama_ahli_gizi text NOT NULL DEFAULT '',
+    nama_yayasan text NOT NULL DEFAULT '',
+    ketua_yayasan text NOT NULL DEFAULT '',
+    nama_akuntan text NOT NULL DEFAULT '',
+    nama_chef text NOT NULL DEFAULT '',
+    nama_asisten_lapangan text NOT NULL DEFAULT '',
+    tahun_anggaran text NOT NULL DEFAULT '',
+    awal_periode_berikutnya text NOT NULL DEFAULT '',
+    periode_dates jsonb NOT NULL DEFAULT '[]'::jsonb,
+    kop_line1 text NOT NULL DEFAULT 'BADAN GIZI NASIONAL',
+    kop_line2 text NOT NULL DEFAULT 'SATUAN PELAYANAN PEMENUHAN GIZI',
+    paper_size text NOT NULL DEFAULT 'A4' CHECK (paper_size IN ('A4','F4')),
+    onboarding_completed boolean NOT NULL DEFAULT false,
+    is_locked boolean NOT NULL DEFAULT false,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_sppg_profiles_user_id ON sppg_profiles (user_id)`,
+  `CREATE TABLE IF NOT EXISTS rujukan_juknis_2025 (
+    no integer PRIMARY KEY,
+    kode_sasaran text NOT NULL UNIQUE,
+    kelompok text NOT NULL,
+    distribusi text NOT NULL DEFAULT 'Siang',
+    rujukan_akg text NOT NULL DEFAULT '30-35%',
+    energi_min numeric(8,2) NOT NULL DEFAULT 0,
+    energi_max numeric(8,2) NOT NULL DEFAULT 0,
+    protein_min numeric(8,2) NOT NULL DEFAULT 0,
+    protein_max numeric(8,2) NOT NULL DEFAULT 0,
+    lemak_min numeric(8,2) NOT NULL DEFAULT 0,
+    lemak_max numeric(8,2) NOT NULL DEFAULT 0,
+    kh_min numeric(8,2) NOT NULL DEFAULT 0,
+    kh_max numeric(8,2) NOT NULL DEFAULT 0,
+    serat_min numeric(8,2),
+    serat_max numeric(8,2),
+    sumber_regulasi text NOT NULL DEFAULT 'Juknis BGN No. 401.1/2025',
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS penerima_manfaat (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    id_sppg text NOT NULL DEFAULT '',
+    hari_ke integer NOT NULL DEFAULT 1 CHECK (hari_ke >= 1),
+    tanggal date,
+    nama_unit text NOT NULL,
+    alamat_desa text NOT NULL DEFAULT '',
+    tipe_unit text NOT NULL CHECK (tipe_unit IN ('sekolah','tiga_b','tenaga','sampel')),
+    kategori text NOT NULL CHECK (kategori IN ('tk_paud_lb','sd_mi_slb','smp_mts_smplb','sma_smk_ma','pendidik','tenaga_kependidikan','posyandu_3b','sampel')),
+    balita_target_id text DEFAULT '',
+    porsi_besar integer NOT NULL DEFAULT 0 CHECK (porsi_besar >= 0),
+    porsi_kecil integer NOT NULL DEFAULT 0 CHECK (porsi_kecil >= 0),
+    bumil integer NOT NULL DEFAULT 0 CHECK (bumil >= 0),
+    busui integer NOT NULL DEFAULT 0 CHECK (busui >= 0),
+    balita integer NOT NULL DEFAULT 0 CHECK (balita >= 0),
+    mp_asi integer NOT NULL DEFAULT 0 CHECK (mp_asi >= 0),
+    alergi_besar integer NOT NULL DEFAULT 0 CHECK (alergi_besar >= 0),
+    alergi_kecil integer NOT NULL DEFAULT 0 CHECK (alergi_kecil >= 0),
+    sampel_besar integer NOT NULL DEFAULT 0 CHECK (sampel_besar >= 0),
+    sampel_kecil integer NOT NULL DEFAULT 0 CHECK (sampel_kecil >= 0),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS master_menu (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    plan_id text NOT NULL DEFAULT 'default',
+    plan_title text NOT NULL DEFAULT 'Menu Utama',
+    diet_type text NOT NULL DEFAULT 'Standar' CHECK (diet_type IN ('Standar','Alergi','Kering','MP-ASI')),
+    sasaran_ids text NOT NULL DEFAULT '',
+    hari_ke integer NOT NULL DEFAULT 1 CHECK (hari_ke >= 1),
+    tanggal date,
+    nama_menu text NOT NULL,
+    karbohidrat text NOT NULL DEFAULT '',
+    lauk_hewani text NOT NULL DEFAULT '',
+    lauk_nabati text NOT NULL DEFAULT '',
+    sayur text NOT NULL DEFAULT '',
+    buah text NOT NULL DEFAULT '',
+    susu text DEFAULT '',
+    durasi_tipe text NOT NULL DEFAULT '1_minggu',
+    hari_kerja_per_minggu integer NOT NULL DEFAULT 5 CHECK (hari_kerja_per_minggu IN (5,6,7)),
+    last_sent_at timestamptz,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS sandbox_gizi (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    tipe_entri text NOT NULL DEFAULT 'koleksi_menu' CHECK (tipe_entri IN ('koleksi_menu','standar_resep')),
+    kategori_resep text DEFAULT '',
+    nama_menu_resep text NOT NULL,
+    jenis_menu text NOT NULL DEFAULT 'Basah',
+    rujukan_akg_type text NOT NULL DEFAULT 'sd_besar',
+    sasaran_ids text NOT NULL DEFAULT '',
+    tkpi_id text NOT NULL DEFAULT '',
+    nama_bahan text NOT NULL,
+    berat_bb numeric(10,2) NOT NULL DEFAULT 0,
+    satuan_po text NOT NULL DEFAULT 'KG',
+    harga_satuan numeric(12,2) NOT NULL DEFAULT 0,
+    bdd numeric(6,2) NOT NULL DEFAULT 100,
+    energi_kkal numeric(10,2) NOT NULL DEFAULT 0,
+    protein_g numeric(10,2) NOT NULL DEFAULT 0,
+    lemak_g numeric(10,2) NOT NULL DEFAULT 0,
+    kh_g numeric(10,2) NOT NULL DEFAULT 0,
+    serat_g numeric(10,2) NOT NULL DEFAULT 0,
+    est_harga_porsi numeric(12,2) NOT NULL DEFAULT 0,
+    catatan text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS nilai_gizi_food_cost (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    hari_ke integer NOT NULL DEFAULT 1 CHECK (hari_ke >= 1),
+    tanggal date,
+    jenis_menu text NOT NULL DEFAULT 'Basah' CHECK (jenis_menu IN ('Basah','Alergi','Kering','MP-ASI','3B-Basah','3B-Alergi','3B-Kering')),
+    kategori_label text NOT NULL DEFAULT 'Porsi Besar',
+    porsi_tipe text NOT NULL DEFAULT 'besar' CHECK (porsi_tipe IN ('besar','kecil')),
+    nama_menu text NOT NULL DEFAULT '',
+    tkpi_id text NOT NULL DEFAULT '',
+    nama_bahan text NOT NULL,
+    berat_bb numeric(10,2) NOT NULL DEFAULT 0,
+    satuan_po text NOT NULL DEFAULT 'KG',
+    harga_satuan numeric(12,2) NOT NULL DEFAULT 0,
+    formula text NOT NULL DEFAULT 'kg' CHECK (formula IN ('kg','potong','ekor','buah','butir')),
+    bdd numeric(6,2) NOT NULL DEFAULT 100,
+    bk_gram numeric(10,2) NOT NULL DEFAULT 0,
+    jumlah_manfaat integer NOT NULL DEFAULT 0,
+    buffer_pct numeric(6,2) NOT NULL DEFAULT 2.5,
+    bumbu_pct numeric(6,2) NOT NULL DEFAULT 10,
+    energi_kkal numeric(10,2) NOT NULL DEFAULT 0,
+    protein_g numeric(10,2) NOT NULL DEFAULT 0,
+    lemak_g numeric(10,2) NOT NULL DEFAULT 0,
+    kh_g numeric(10,2) NOT NULL DEFAULT 0,
+    serat_g numeric(10,2) NOT NULL DEFAULT 0,
+    total_kebutuhan_kg numeric(12,3) NOT NULL DEFAULT 0,
+    total_harga numeric(14,2) NOT NULL DEFAULT 0,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS po_bahan (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    nomor_po text NOT NULL,
+    tanggal_po date NOT NULL,
+    nama_sheet text NOT NULL DEFAULT 'Nota Pesanan Harian',
+    nama_pemasok text NOT NULL DEFAULT '',
+    kontak_pemasok text NOT NULL DEFAULT '',
+    kategori_bahan text NOT NULL DEFAULT 'Bahan Utama',
+    nama_bahan text NOT NULL,
+    jumlah numeric(12,3) NOT NULL DEFAULT 0,
+    satuan text NOT NULL DEFAULT 'KG',
+    harga_satuan numeric(12,2) NOT NULL DEFAULT 0,
+    total_harga numeric(14,2) NOT NULL DEFAULT 0,
+    status_po text NOT NULL DEFAULT 'draft' CHECK (status_po IN ('draft','dikirim','diterima','selesai','batal')),
+    keterangan text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS menu_ikss (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    group_key text NOT NULL DEFAULT 'sd_besar',
+    judul_lembar text NOT NULL DEFAULT 'IKSS Porsi Besar',
+    hari_ke integer NOT NULL DEFAULT 1 CHECK (hari_ke >= 1),
+    tanggal date,
+    periode_label text NOT NULL DEFAULT '',
+    nama_menu text NOT NULL DEFAULT '',
+    jumlah_manfaat integer NOT NULL DEFAULT 0,
+    energi_kkal numeric(10,2) NOT NULL DEFAULT 0,
+    protein_g numeric(10,2) NOT NULL DEFAULT 0,
+    lemak_g numeric(10,2) NOT NULL DEFAULT 0,
+    kh_g numeric(10,2) NOT NULL DEFAULT 0,
+    serat_g numeric(10,2) NOT NULL DEFAULT 0,
+    posted boolean NOT NULL DEFAULT false,
+    posted_at timestamptz,
+    caption text NOT NULL DEFAULT '',
+    photo_url text DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS form_sop (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    sub_tab text NOT NULL CHECK (sub_tab IN ('organoleptik','pemorsian','sampel','penyimpanan','suhu_masak','pendinginan','suhu_ompreng')),
+    tanggal date,
+    hari_ke integer NOT NULL DEFAULT 1 CHECK (hari_ke >= 1),
+    kelompok_sasaran text NOT NULL DEFAULT '',
+    nama_hidangan_menu text NOT NULL DEFAULT '',
+    parameter_utama text NOT NULL DEFAULT '',
+    nilai_uji text NOT NULL DEFAULT '',
+    status_hasil text NOT NULL DEFAULT 'OK',
+    petugas text NOT NULL DEFAULT '',
+    catatan text NOT NULL DEFAULT '',
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS arsip_dokumen (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    source text NOT NULL CHECK (source IN ('ikss','sop')),
+    sub_type text NOT NULL DEFAULT '',
+    title text NOT NULL,
+    periode_label text NOT NULL DEFAULT '',
+    sasaran_summary text NOT NULL DEFAULT '',
+    is_auto_archive boolean NOT NULL DEFAULT false,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE TABLE IF NOT EXISTS comments (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    comment text NOT NULL CHECK (char_length(comment) BETWEEN 1 AND 1000),
+    author_name text DEFAULT '',
+    author_email text DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    created_at_ms bigint NOT NULL DEFAULT (extract(epoch from now()) * 1000)::bigint
+  )`,
+  `ALTER TABLE comments
+    ADD COLUMN IF NOT EXISTS id text,
+    ADD COLUMN IF NOT EXISTS user_id text NOT NULL DEFAULT 'legacy_user',
+    ADD COLUMN IF NOT EXISTS comment text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS author_name text DEFAULT '',
+    ADD COLUMN IF NOT EXISTS author_email text DEFAULT '',
+    ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS created_at_ms bigint NOT NULL DEFAULT (extract(epoch from now()) * 1000)::bigint`,
+  `UPDATE comments
+    SET id = 'cmt_legacy_' || substr(md5(random()::text || clock_timestamp()::text), 1, 12)
+    WHERE id IS NULL OR id = ''`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_comments_id_unique ON comments (id)`,
+  `CREATE INDEX IF NOT EXISTS idx_comments_user_created ON comments (user_id, created_at_ms DESC)`,
+  `DO $$
+  DECLARE
+    tbl text;
+    fk_name text;
+    idx_name text;
+    user_tables text[] := ARRAY[
+      'workspace_partitions', 'sppg_profiles', 'penerima_manfaat', 'master_menu',
+      'sandbox_gizi', 'nilai_gizi_food_cost', 'po_bahan', 'menu_ikss',
+      'form_sop', 'arsip_dokumen', 'comments'
+    ];
+    sppg_child_tables text[] := ARRAY[
+      'penerima_manfaat', 'master_menu', 'nilai_gizi_food_cost',
+      'po_bahan', 'menu_ikss', 'form_sop'
+    ];
+  BEGIN
+    FOREACH tbl IN ARRAY user_tables LOOP
+      EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS user_id text', tbl);
+      EXECUTE format('UPDATE %I SET user_id = ''legacy_user'' WHERE user_id IS NULL OR user_id = ''''', tbl);
+      EXECUTE format('ALTER TABLE %I ALTER COLUMN user_id SET DEFAULT ''legacy_user''', tbl);
+      EXECUTE format('ALTER TABLE %I ALTER COLUMN user_id SET NOT NULL', tbl);
+      EXECUTE format(
+        'INSERT INTO users (id) SELECT DISTINCT user_id FROM %I WHERE user_id IS NOT NULL AND user_id <> '''' ON CONFLICT (id) DO NOTHING',
+        tbl
+      );
+      idx_name := 'idx_' || tbl || '_user_fk';
+      EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (user_id)', idx_name, tbl);
+      fk_name := 'fk_' || tbl || '_user';
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = fk_name) THEN
+        EXECUTE format(
+          'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE',
+          tbl, fk_name
+        );
+      END IF;
+    END LOOP;
+    FOREACH tbl IN ARRAY sppg_child_tables LOOP
+      EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS sppg_profile_id text', tbl);
+      idx_name := 'idx_' || tbl || '_sppg_profile_fk';
+      EXECUTE format('CREATE INDEX IF NOT EXISTS %I ON %I (sppg_profile_id)', idx_name, tbl);
+      fk_name := 'fk_' || tbl || '_sppg_profile';
+      IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = fk_name) THEN
+        EXECUTE format(
+          'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (sppg_profile_id) REFERENCES sppg_profiles(id) ON DELETE SET NULL',
+          tbl, fk_name
+        );
+      END IF;
+    END LOOP;
+  END $$`,
+  `INSERT INTO rujukan_juknis_2025 (
+    no, kode_sasaran, kelompok, distribusi, rujukan_akg,
+    energi_min, energi_max, protein_min, protein_max,
+    lemak_min, lemak_max, kh_min, kh_max, sumber_regulasi
+  ) VALUES
+    (1,  'tk_paud_lb',          'Siswa TK/PAUD/LB',             'Pagi',  '20-25%', 280, 350,  5.0,  6.3, 10.0, 12.5,  44.0,  55.0, 'Juknis BGN No. 401.1/2025'),
+    (2,  'sd_kecil',            'Siswa SD/MI/SLB Kelas 1-3',    'Pagi',  '20-25%', 330, 413,  8.0, 10.0, 11.0, 13.8,  50.0,  62.5, 'Juknis BGN No. 401.1/2025'),
+    (3,  'sd_besar',            'Siswa SD/MI/SLB Kelas 4-6',    'Siang', '30-35%', 585, 683, 15.8, 18.4, 19.5, 22.8,  87.0, 101.5, 'Juknis BGN No. 401.1/2025'),
+    (4,  'smp',                 'Siswa SMP/MTS/SMPLB',          'Siang', '30-35%', 668, 779, 20.3, 23.6, 22.5, 26.3,  97.7, 113.8, 'Juknis BGN No. 401.1/2025'),
+    (5,  'sma',                 'Siswa SMA/SMK/MK/MASMALB',     'Siang', '30-35%', 713, 831, 21.0, 24.5, 22.5, 26.3, 105.0, 122.5, 'Juknis BGN No. 401.1/2025'),
+    (6,  'pendidik',            'Pendidik',                     'Siang', '30-35%', 713, 831, 21.0, 24.5, 22.5, 26.3, 105.0, 122.5, 'Juknis BGN No. 401.1/2025'),
+    (7,  'tenaga_kependidikan', 'Tenaga Pendidikan',            'Siang', '30-35%', 713, 831, 21.0, 24.5, 22.5, 26.3, 105.0, 122.5, 'Juknis BGN No. 401.1/2025'),
+    (8,  'anak_balita',         'Anak Balita',                  'Siang', '30-35%', 405, 473,  6.0,  7.0, 13.5, 15.8,  64.5,  75.3, 'Juknis BGN No. 401.1/2025'),
+    (9,  'anak_balita_13_59',   'Anak Balita Usia 13-59 Bulan', 'Siang', '20-25%', 270, 338,  4.0,  5.0,  9.0, 11.3,  43.0,  53.8, 'Juknis BGN No. 401.1/2025'),
+    (10, 'balita_6_11',         'Balita 6-11 Bulan',            'Siang', '30-35%', 240, 280,  4.5,  5.2, 10.5, 12.2,  31.5,  36.7, 'Juknis BGN No. 401.1/2025'),
+    (11, 'ibu_hamil',           'Ibu Hamil',                    'Siang', '30-35%', 753, 879, 22.1, 25.8, 20.2, 23.6, 118.5, 138.3, 'Juknis BGN No. 401.1/2025'),
+    (12, 'ibu_menyusui',        'Ibu Menyusui',                 'Siang', '30-35%', 782, 912, 26.3, 30.6, 20.2, 23.5, 123.0, 143.5, 'Juknis BGN No. 401.1/2025')
+  ON CONFLICT (no) DO NOTHING`,
+];
+
+export async function setupNeonSchema(force = false): Promise<{
+  ok: boolean;
+  tablesCount: number;
+  error?: string;
+}> {
+  const url = getNeonDatabaseUrl();
+  if (!url) {
+    return {
+      ok: false,
+      tablesCount: 0,
+      error: "DATABASE_URL belum diatur di Secrets server / Environment Variables.",
+    };
+  }
+  if (!force && schemaReadyForUrl === url) {
+    return { ok: true, tablesCount: ALL_SCHEMA_TABLES.length };
+  }
+  try {
+    const sql = getSqlClient();
+    for (const stmt of SCHEMA_STATEMENTS) {
+      await sql.query(stmt);
+    }
+    schemaReadyForUrl = url;
+    return { ok: true, tablesCount: ALL_SCHEMA_TABLES.length };
+  } catch (err) {
+    console.error("[Neon] Setup schema failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      tablesCount: 0,
+      error: "Gagal membuat tabel di Neon PostgreSQL. Periksa hak akses dan DATABASE_URL.",
+    };
+  }
+}
+
+/**
+ * Automatic idempotent schema bootstrap. Runs once per process per DATABASE_URL
+ * with concurrency coalescing so simultaneous saves never run DDL twice.
+ */
+export async function ensureNeonSchemaReady(): Promise<boolean> {
+  const url = getNeonDatabaseUrl();
+  if (!url) return false;
+  if (schemaReadyForUrl === url) return true;
+  if (schemaBootstrapInFlight) {
+    return schemaBootstrapInFlight;
+  }
+  schemaBootstrapInFlight = (async () => {
+    try {
+      const sql = getSqlClient();
+      const rows = (await withNeonRetry(() =>
+        sql.query(
+          `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+        )
+      )) as Array<{ table_name: string }>;
+      const existing = new Set(rows.map((r) => String(r.table_name)));
+      const allPresent = ALL_SCHEMA_TABLES.every((t) => existing.has(t));
+      if (allPresent) {
+        // Still verify FK/column migration once in case legacy tables exist
+        const fkCheck = (await withNeonRetry(() =>
+          sql.query(
+            `SELECT conname FROM pg_constraint WHERE conname = 'fk_comments_user'`
+          )
+        )) as Array<{ conname: string }>;
+        if (fkCheck.length > 0) {
+          schemaReadyForUrl = url;
+          return true;
+        }
+      }
+      const res = await setupNeonSchema(true);
+      return res.ok;
+    } catch (err) {
+      console.error(
+        "[Neon] Auto schema check failed:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
+    } finally {
+      schemaBootstrapInFlight = null;
+    }
+  })();
+  return schemaBootstrapInFlight;
+}
+
+export async function getNeonStatus(userId?: string): Promise<{
+  ok: boolean;
+  configured: boolean;
+  autoSchemaReady: boolean;
+  projectId: string;
+  branchesUrl: string;
+  tablesPresent: string[];
+  missingTables: string[];
+  tableRowCounts: Record<string, number>;
+  connectionInfo: NeonConnectionInfo;
+  lastMirrorAtIso: string | null;
+  lastMirrorOk: boolean | null;
+  lastMirrorError: string | null;
+  lastMirrorCount: number;
+  error?: string;
+}> {
+  const telemetry = getNeonMirrorTelemetry();
+  if (!telemetry.configured) {
+    return {
+      ok: true,
+      configured: false,
+      autoSchemaReady: false,
+      projectId: NEON_PROJECT_ID,
+      branchesUrl: NEON_BRANCHES_URL,
+      tablesPresent: [],
+      missingTables: [...ALL_SCHEMA_TABLES],
+      tableRowCounts: {},
+      connectionInfo: telemetry.connectionInfo,
+      lastMirrorAtIso: telemetry.lastMirrorAtIso,
+      lastMirrorOk: telemetry.lastMirrorOk,
+      lastMirrorError: telemetry.lastMirrorError,
+      lastMirrorCount: telemetry.lastMirrorCount,
+      error: telemetry.connectionInfo.diagnosticMessage || undefined,
+    };
+  }
+  try {
+    await withNeonRetry(() => ensureNeonSchemaReady());
+    const sql = getSqlClient();
+    const rows = (await withNeonRetry(() =>
+      sql.query(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+      )
+    )) as Array<{ table_name: string }>;
+    const existingSet = new Set(rows.map((r) => String(r.table_name)));
+    const tablesPresent = ALL_SCHEMA_TABLES.filter((t) => existingSet.has(t));
+    const missingTables = ALL_SCHEMA_TABLES.filter((t) => !existingSet.has(t));
+
+    const tableRowCounts: Record<string, number> = {};
+    const validUid = userId && SAFE_ID_PATTERN.test(userId) ? userId : "";
+    for (const tbl of tablesPresent) {
+      try {
+        if (tbl === "rujukan_juknis_2025") {
+          const cntRows = (await sql.query(
+            `SELECT COUNT(*)::int AS cnt FROM rujukan_juknis_2025`
+          )) as Array<{ cnt: number }>;
+          tableRowCounts[tbl] = Number(cntRows[0]?.cnt || 0);
+        } else if (tbl === "users") {
+          const cntRows = validUid
+            ? ((await sql.query(`SELECT COUNT(*)::int AS cnt FROM users WHERE id = $1`, [
+                validUid,
+              ])) as Array<{ cnt: number }>)
+            : ((await sql.query(`SELECT COUNT(*)::int AS cnt FROM users`)) as Array<{
+                cnt: number;
+              }>);
+          tableRowCounts[tbl] = Number(cntRows[0]?.cnt || 0);
+        } else if (validUid) {
+          const cntRows = (await sql.query(
+            `SELECT COUNT(*)::int AS cnt FROM ${tbl} WHERE user_id = $1`,
+            [validUid]
+          )) as Array<{ cnt: number }>;
+          tableRowCounts[tbl] = Number(cntRows[0]?.cnt || 0);
+        }
+      } catch {
+        // Ignore individual count failure gracefully
+      }
+    }
+
+    const updatedTel = getNeonMirrorTelemetry();
+    return {
+      ok: true,
+      configured: true,
+      autoSchemaReady: updatedTel.autoSchemaReady,
+      projectId: NEON_PROJECT_ID,
+      branchesUrl: NEON_BRANCHES_URL,
+      tablesPresent,
+      missingTables,
+      tableRowCounts,
+      connectionInfo: updatedTel.connectionInfo,
+      lastMirrorAtIso: updatedTel.lastMirrorAtIso,
+      lastMirrorOk: updatedTel.lastMirrorOk,
+      lastMirrorError: updatedTel.lastMirrorError,
+      lastMirrorCount: updatedTel.lastMirrorCount,
+    };
+  } catch (err) {
+    console.error("[Neon] Status check failed:", err instanceof Error ? err.message : String(err));
+    const updatedTel = getNeonMirrorTelemetry();
+    return {
+      ok: false,
+      configured: true,
+      autoSchemaReady: updatedTel.autoSchemaReady,
+      projectId: NEON_PROJECT_ID,
+      branchesUrl: NEON_BRANCHES_URL,
+      tablesPresent: [],
+      missingTables: [...ALL_SCHEMA_TABLES],
+      tableRowCounts: {},
+      connectionInfo: updatedTel.connectionInfo,
+      lastMirrorAtIso: updatedTel.lastMirrorAtIso,
+      lastMirrorOk: updatedTel.lastMirrorOk,
+      lastMirrorError: updatedTel.lastMirrorError,
+      lastMirrorCount: updatedTel.lastMirrorCount,
+      error: "Gagal terhubung ke database Neon. Periksa DATABASE_URL dan pastikan branch sedang aktif.",
+    };
+  }
+}
+
+export interface NeonPartitionInput {
+  partitionId: string;
+  panel: string;
+  kind?: string;
+  dateKey?: string | null;
+  data: unknown;
+  txId?: string | null;
+  txRevision?: number;
+  writerId?: string | null;
+}
+
+export async function ensureNeonUser(params: {
+  userId: string;
+  email?: string;
+  displayName?: string;
+  role?: "USER" | "ADMIN";
+}): Promise<void> {
+  if (!isNeonConfigured() || !SAFE_ID_PATTERN.test(params.userId)) return;
+  const sql = getSqlClient();
+  const safeRole = params.role === "ADMIN" ? "ADMIN" : "USER";
+  await withNeonRetry(() =>
+    sql.query(
+      `INSERT INTO users (id, email, display_name, role, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, now(), now())
+       ON CONFLICT (id) DO UPDATE SET
+         email = CASE WHEN EXCLUDED.email <> '' THEN EXCLUDED.email ELSE users.email END,
+         display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE users.display_name END,
+         role = EXCLUDED.role,
+         updated_at = now()`,
+      [
+        params.userId,
+        String(params.email || "").slice(0, 256),
+        String(params.displayName || "").slice(0, 160),
+        safeRole,
+      ]
+    )
+  );
+}
+
+/**
+ * Projects structured partition payloads into the dedicated relational Neon tables
+ * so users immediately see readable rows in Neon Console -> Tables (not just raw JSON blobs).
+ * Best-effort per table: failures on optional projection never roll back workspace_partitions.
+ */
+async function projectPartitionsToRelationalTables(
+  sql: ReturnType<typeof getSqlClient>,
+  userId: string,
+  partitions: NeonPartitionInput[],
+  fallbackNamaSppg?: string
+): Promise<{ projectedRows: number; sppgProfileId: string | null }> {
+  let projectedRows = 0;
+  let sppgProfileId: string | null = null;
+  let idSppgGlobal = "";
+
+  // Check if user already has a sppg_profiles row so child FK links work even on partial saves
+  try {
+    const existingSppg = (await sql.query(
+      `SELECT id, id_sppg FROM sppg_profiles WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+      [userId]
+    )) as Array<{ id: string; id_sppg: string }>;
+    if (existingSppg[0]?.id) {
+      sppgProfileId = existingSppg[0].id;
+      idSppgGlobal = existingSppg[0].id_sppg || "";
+    }
+  } catch {
+    // Table may not exist yet or query transient; continue safely
+  }
+
+  // Pass 1: Ensure SPPG profile is upserted first so FK reference exists for child tables
+  for (const part of partitions) {
+    if (part.panel !== "sppg" || part.partitionId !== "panel_sppg") continue;
+    const obj = safeParseObject(part.data);
+    if (!obj) continue;
+    const profile = (obj.profile && typeof obj.profile === "object" ? obj.profile : {}) as Record<
+      string,
+      any
+    >;
+    const namaLembaga = clampStr(
+      profile.namaLembaga || fallbackNamaSppg || "SPPG",
+      240,
+      "SPPG"
+    ).trim() || "SPPG";
+    const rowId = makeSafeId("sppg", [userId]);
+    const idSppg = clampStr(profile.idSPPG || "", 120);
+    const paperSize = obj.paperSize === "F4" ? "F4" : "A4";
+    const periodeDatesJson = JSON.stringify(
+      Array.isArray(profile.periodeDates) ? profile.periodeDates.slice(0, 62) : []
+    );
+    try {
+      await sql.query(
+        `INSERT INTO sppg_profiles (
+          id, user_id, id_sppg, nama_lembaga, alamat, kab_kota, provinsi, no_hp_sppi,
+          nama_kepala, nama_ahli_gizi, nama_yayasan, ketua_yayasan, nama_akuntan,
+          nama_chef, nama_asisten_lapangan, tahun_anggaran, awal_periode_berikutnya,
+          periode_dates, kop_line1, kop_line2, paper_size, onboarding_completed, is_locked, updated_at
+        ) VALUES (
+          $1, $2, $3, $4, $5, $6, $7, $8,
+          $9, $10, $11, $12, $13,
+          $14, $15, $16, $17,
+          $18::jsonb, $19, $20, $21, $22, $23, now()
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          id_sppg = EXCLUDED.id_sppg,
+          nama_lembaga = EXCLUDED.nama_lembaga,
+          alamat = EXCLUDED.alamat,
+          kab_kota = EXCLUDED.kab_kota,
+          provinsi = EXCLUDED.provinsi,
+          no_hp_sppi = EXCLUDED.no_hp_sppi,
+          nama_kepala = EXCLUDED.nama_kepala,
+          nama_ahli_gizi = EXCLUDED.nama_ahli_gizi,
+          nama_yayasan = EXCLUDED.nama_yayasan,
+          ketua_yayasan = EXCLUDED.ketua_yayasan,
+          nama_akuntan = EXCLUDED.nama_akuntan,
+          nama_chef = EXCLUDED.nama_chef,
+          nama_asisten_lapangan = EXCLUDED.nama_asisten_lapangan,
+          tahun_anggaran = EXCLUDED.tahun_anggaran,
+          awal_periode_berikutnya = EXCLUDED.awal_periode_berikutnya,
+          periode_dates = EXCLUDED.periode_dates,
+          kop_line1 = EXCLUDED.kop_line1,
+          kop_line2 = EXCLUDED.kop_line2,
+          paper_size = EXCLUDED.paper_size,
+          onboarding_completed = EXCLUDED.onboarding_completed,
+          is_locked = EXCLUDED.is_locked,
+          updated_at = now()`,
+        [
+          rowId,
+          userId,
+          idSppg,
+          namaLembaga,
+          clampStr(profile.alamat, 500),
+          clampStr(profile.kabKota, 160),
+          clampStr(profile.provinsi, 160),
+          clampStr(profile.noHpSPPI, 64),
+          clampStr(profile.namaKepala, 200),
+          clampStr(profile.namaAhliGizi, 200),
+          clampStr(profile.namaYayasan, 200),
+          clampStr(profile.ketuaYayasan, 200),
+          clampStr(profile.namaAkuntan, 200),
+          clampStr(profile.namaChef, 200),
+          clampStr(profile.namaAsistenLapangan, 200),
+          clampStr(profile.tahunAnggaran, 32),
+          clampStr(profile.awalPeriodeBerikutnya, 32),
+          periodeDatesJson,
+          clampStr(obj.kopLine1, 200, "BADAN GIZI NASIONAL"),
+          clampStr(obj.kopLine2, 200, "SATUAN PELAYANAN PEMENUHAN GIZI"),
+          paperSize,
+          Boolean(profile.onboardingCompleted),
+          Boolean(profile.isLocked),
+        ]
+      );
+      sppgProfileId = rowId;
+      idSppgGlobal = idSppg;
+      projectedRows += 1;
+    } catch (err) {
+      console.warn(
+        "[Neon] Project sppg_profiles warning:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  // Pass 2: Project each operational panel within a safe row budget
+  for (const part of partitions) {
+    if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+    const obj = safeParseObject(part.data);
+    if (!obj) continue;
+
+    try {
+      // --- PENERIMA MANFAAT ---
+      if (part.panel === "penerima") {
+        if (part.partitionId === "panel_penerima_base") {
+          const sekolahList = Array.isArray(obj.sekolah) ? obj.sekolah : [];
+          for (const s of sekolahList) {
+            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            if (!s || typeof s !== "object") continue;
+            const id = makeSafeId("pm_skl", [userId, s.id || s.namaSekolah]);
+            await sql.query(
+              `INSERT INTO penerima_manfaat (
+                id, user_id, sppg_profile_id, id_sppg, hari_ke, nama_unit, alamat_desa,
+                tipe_unit, kategori, porsi_besar, porsi_kecil, alergi_besar, updated_at
+              ) VALUES ($1,$2,$3,$4,1,$5,$6,'sekolah','sd_mi_slb',$7,$8,$9,now())
+              ON CONFLICT (id) DO UPDATE SET
+                sppg_profile_id = EXCLUDED.sppg_profile_id,
+                id_sppg = EXCLUDED.id_sppg,
+                nama_unit = EXCLUDED.nama_unit,
+                alamat_desa = EXCLUDED.alamat_desa,
+                porsi_besar = EXCLUDED.porsi_besar,
+                porsi_kecil = EXCLUDED.porsi_kecil,
+                alergi_besar = EXCLUDED.alergi_besar,
+                updated_at = now()`,
+              [
+                id,
+                userId,
+                sppgProfileId,
+                idSppgGlobal,
+                clampStr(s.namaSekolah || "Sekolah", 240, "Sekolah"),
+                clampStr(s.alamatDesa, 300),
+                toSafeInt(s.porsiBesar),
+                toSafeInt(s.porsiKecil),
+                toSafeInt(s.alergi),
+              ]
+            );
+            projectedRows += 1;
+          }
+          const tigabList = Array.isArray(obj.tigab) ? obj.tigab : [];
+          for (const t of tigabList) {
+            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            if (!t || typeof t !== "object") continue;
+            const id = makeSafeId("pm_3b", [userId, t.id || t.namaDesa]);
+            await sql.query(
+              `INSERT INTO penerima_manfaat (
+                id, user_id, sppg_profile_id, id_sppg, hari_ke, nama_unit, alamat_desa,
+                tipe_unit, kategori, bumil, busui, balita, mp_asi, alergi_kecil, updated_at
+              ) VALUES ($1,$2,$3,$4,1,$5,$5,'tiga_b','posyandu_3b',$6,$7,$8,$9,$10,now())
+              ON CONFLICT (id) DO UPDATE SET
+                sppg_profile_id = EXCLUDED.sppg_profile_id,
+                id_sppg = EXCLUDED.id_sppg,
+                nama_unit = EXCLUDED.nama_unit,
+                bumil = EXCLUDED.bumil,
+                busui = EXCLUDED.busui,
+                balita = EXCLUDED.balita,
+                mp_asi = EXCLUDED.mp_asi,
+                alergi_kecil = EXCLUDED.alergi_kecil,
+                updated_at = now()`,
+              [
+                id,
+                userId,
+                sppgProfileId,
+                idSppgGlobal,
+                clampStr(t.namaDesa || "Posyandu 3B", 240, "Posyandu 3B"),
+                toSafeInt(t.bumil),
+                toSafeInt(t.busui),
+                toSafeInt(t.balita),
+                toSafeInt(t.mpAsi),
+                toSafeInt(t.alergi),
+              ]
+            );
+            projectedRows += 1;
+          }
+        } else if (part.kind === "panel_date") {
+          const dayObj = (obj.activeDay || obj.poolDay) as Record<string, any> | undefined;
+          const uraian = dayObj && Array.isArray(dayObj.uraian) ? dayObj.uraian : [];
+          const tanggal = toIsoDateOrNull(part.dateKey || dayObj?.tanggal);
+          const hariKe = Math.max(1, toSafeInt(dayObj?.hariKe, 1, 1, 366));
+          for (const u of uraian) {
+            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            if (!u || typeof u !== "object") continue;
+            const tipeUnit = ALLOWED_PM_UNIT.has(String(u.tipeUnit)) ? String(u.tipeUnit) : "sekolah";
+            const kategori = ALLOWED_PM_KAT.has(String(u.kategori)) ? String(u.kategori) : "sd_mi_slb";
+            const id = makeSafeId("pm_d", [userId, tanggal || `h${hariKe}`, u.id || u.nama]);
+            await sql.query(
+              `INSERT INTO penerima_manfaat (
+                id, user_id, sppg_profile_id, id_sppg, hari_ke, tanggal, nama_unit,
+                tipe_unit, kategori, balita_target_id, porsi_besar, porsi_kecil,
+                bumil, busui, alergi_besar, alergi_kecil, sampel_besar, sampel_kecil, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
+              ON CONFLICT (id) DO UPDATE SET
+                sppg_profile_id = EXCLUDED.sppg_profile_id,
+                hari_ke = EXCLUDED.hari_ke,
+                tanggal = EXCLUDED.tanggal,
+                nama_unit = EXCLUDED.nama_unit,
+                tipe_unit = EXCLUDED.tipe_unit,
+                kategori = EXCLUDED.kategori,
+                balita_target_id = EXCLUDED.balita_target_id,
+                porsi_besar = EXCLUDED.porsi_besar,
+                porsi_kecil = EXCLUDED.porsi_kecil,
+                bumil = EXCLUDED.bumil,
+                busui = EXCLUDED.busui,
+                alergi_besar = EXCLUDED.alergi_besar,
+                alergi_kecil = EXCLUDED.alergi_kecil,
+                sampel_besar = EXCLUDED.sampel_besar,
+                sampel_kecil = EXCLUDED.sampel_kecil,
+                updated_at = now()`,
+              [
+                id,
+                userId,
+                sppgProfileId,
+                idSppgGlobal,
+                hariKe,
+                tanggal,
+                clampStr(u.nama || "Unit Sasaran", 240, "Unit Sasaran"),
+                tipeUnit,
+                kategori,
+                clampStr(u.balitaTargetId, 64),
+                toSafeInt(u.porsiBesar),
+                toSafeInt(u.porsiKecil),
+                toSafeInt(u.bumil),
+                toSafeInt(u.busui),
+                toSafeInt(u.alergiBesar),
+                toSafeInt(u.alergiKecil),
+                toSafeInt(u.sampelBesar),
+                toSafeInt(u.sampelKecil),
+              ]
+            );
+            projectedRows += 1;
+          }
+        }
+      }
+
+      // --- MASTER MENU ---
+      if (part.panel === "menu" && part.kind === "panel_date") {
+        const byPlanId = (obj.byPlanId && typeof obj.byPlanId === "object" ? obj.byPlanId : {}) as Record<
+          string,
+          any
+        >;
+        const tanggal = toIsoDateOrNull(part.dateKey);
+        for (const [planId, entry] of Object.entries(byPlanId)) {
+          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!entry || typeof entry !== "object") continue;
+          const dayData = (entry.dayByDate || entry.dayAtIndex?.day) as Record<string, any> | undefined;
+          if (!dayData || typeof dayData !== "object") continue;
+          const hariKe = Math.max(1, toSafeInt(entry.dayAtIndex?.idx !== undefined ? Number(entry.dayAtIndex.idx) + 1 : dayData.hariKe, 1, 1, 366));
+          const namaMenu = clampStr(dayData.namaMenu || "", 260).trim();
+          const hasContent =
+            namaMenu ||
+            dayData.karbohidrat ||
+            dayData.laukHewani ||
+            dayData.laukNabati ||
+            dayData.sayur ||
+            dayData.buah ||
+            dayData.susu;
+          if (!hasContent) continue;
+          const dietType = ALLOWED_DIET_TYPES.has(String(dayData.dietType))
+            ? String(dayData.dietType)
+            : "Standar";
+          const sasaranIds = Array.isArray(entry.sasaranIds)
+            ? entry.sasaranIds.join(",")
+            : "";
+          const id = makeSafeId("mn", [userId, planId, tanggal || `h${hariKe}`]);
+          await sql.query(
+            `INSERT INTO master_menu (
+              id, user_id, sppg_profile_id, plan_id, plan_title, diet_type, sasaran_ids,
+              hari_ke, tanggal, nama_menu, karbohidrat, lauk_hewani, lauk_nabati,
+              sayur, buah, susu, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now())
+            ON CONFLICT (id) DO UPDATE SET
+              sppg_profile_id = EXCLUDED.sppg_profile_id,
+              plan_title = EXCLUDED.plan_title,
+              diet_type = EXCLUDED.diet_type,
+              sasaran_ids = EXCLUDED.sasaran_ids,
+              hari_ke = EXCLUDED.hari_ke,
+              tanggal = EXCLUDED.tanggal,
+              nama_menu = EXCLUDED.nama_menu,
+              karbohidrat = EXCLUDED.karbohidrat,
+              lauk_hewani = EXCLUDED.lauk_hewani,
+              lauk_nabati = EXCLUDED.lauk_nabati,
+              sayur = EXCLUDED.sayur,
+              buah = EXCLUDED.buah,
+              susu = EXCLUDED.susu,
+              updated_at = now()`,
+            [
+              id,
+              userId,
+              sppgProfileId,
+              clampStr(planId, 80, "default"),
+              clampStr(dayData.planTitle || planId, 160, "Menu Utama"),
+              dietType,
+              clampStr(sasaranIds, 400),
+              hariKe,
+              tanggal,
+              namaMenu || "(Tanpa Judul Menu)",
+              clampStr(dayData.karbohidrat, 240),
+              clampStr(dayData.laukHewani, 240),
+              clampStr(dayData.laukNabati, 240),
+              clampStr(dayData.sayur, 240),
+              clampStr(dayData.buah || dayData.buahSusu, 240),
+              clampStr(dayData.susu, 240),
+            ]
+          );
+          projectedRows += 1;
+        }
+      }
+
+      // --- SANDBOX GIZI ---
+      if (part.panel === "gizi" && part.partitionId === "panel_gizi_base") {
+        const items = Array.isArray(obj.cekGiziItems) ? obj.cekGiziItems : [];
+        for (const item of items) {
+          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!item || typeof item !== "object") continue;
+          const id = makeSafeId("gz", [userId, item.id || item.namaMenu || item.tkpiId]);
+          await sql.query(
+            `INSERT INTO sandbox_gizi (
+              id, user_id, tipe_entri, nama_menu_resep, tkpi_id, nama_bahan,
+              berat_bb, harga_satuan, bdd, catatan, updated_at
+            ) VALUES ($1,$2,'koleksi_menu',$3,$4,$5,$6,$7,$8,$9,now())
+            ON CONFLICT (id) DO UPDATE SET
+              nama_menu_resep = EXCLUDED.nama_menu_resep,
+              tkpi_id = EXCLUDED.tkpi_id,
+              nama_bahan = EXCLUDED.nama_bahan,
+              berat_bb = EXCLUDED.berat_bb,
+              harga_satuan = EXCLUDED.harga_satuan,
+              bdd = EXCLUDED.bdd,
+              catatan = EXCLUDED.catatan,
+              updated_at = now()`,
+            [
+              id,
+              userId,
+              clampStr(item.namaMenu || "Menu Sandbox", 240, "Menu Sandbox"),
+              clampStr(item.tkpiId, 120),
+              clampStr(item.namaBahan || item.namaMenu || "Bahan", 240, "Bahan"),
+              toSafeNum(item.berat ?? item.beratBB, 0, 0, 100_000),
+              toSafeNum(item.hargaSatuan, 0, 0, 99_999_999),
+              toSafeNum(item.bdd, 100, 0, 100),
+              clampStr(item.urt || item.catatan, 240),
+            ]
+          );
+          projectedRows += 1;
+        }
+      }
+
+      // --- NILAI GIZI & FOOD COST ---
+      if (part.panel === "foodcost" && part.kind === "panel_date") {
+        const days = Array.isArray(obj.activeDays)
+          ? obj.activeDays
+          : Array.isArray(obj.poolDays)
+          ? obj.poolDays
+          : [];
+        const tanggal = toIsoDateOrNull(part.dateKey);
+        for (const fc of days) {
+          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!fc || typeof fc !== "object") continue;
+          const jenisMenu = ALLOWED_FC_TYPES.has(String(fc.jenisMenu))
+            ? String(fc.jenisMenu)
+            : "Basah";
+          const hariKe = Math.max(1, toSafeInt(fc.hariKe, 1, 1, 366));
+          const groups: Array<{ porsi: "besar" | "kecil"; label: string; arr: any[] }> = [
+            {
+              porsi: "besar",
+              label: "Porsi Besar",
+              arr: Array.isArray(fc.porsiBesarBahan) ? fc.porsiBesarBahan : [],
+            },
+            {
+              porsi: "kecil",
+              label: "Porsi Kecil",
+              arr: Array.isArray(fc.porsiKecilBahan) ? fc.porsiKecilBahan : [],
+            },
+          ];
+          for (const g of groups) {
+            for (const b of g.arr) {
+              if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+              if (!b || typeof b !== "object") continue;
+              const namaBahan = clampStr(b.namaBahan || b.nama || "", 240).trim();
+              if (!namaBahan && !b.tkpiId) continue;
+              const formula = ALLOWED_FC_FORMULAS.has(String(b.formula))
+                ? String(b.formula)
+                : "kg";
+              const id = makeSafeId("fc", [
+                userId,
+                tanggal || `h${hariKe}`,
+                jenisMenu,
+                g.porsi,
+                b.id || b.tkpiId || namaBahan,
+              ]);
+              await sql.query(
+                `INSERT INTO nilai_gizi_food_cost (
+                  id, user_id, sppg_profile_id, hari_ke, tanggal, jenis_menu, kategori_label,
+                  porsi_tipe, nama_menu, tkpi_id, nama_bahan, berat_bb, satuan_po,
+                  harga_satuan, formula, bdd, buffer_pct, bumbu_pct, updated_at
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
+                ON CONFLICT (id) DO UPDATE SET
+                  sppg_profile_id = EXCLUDED.sppg_profile_id,
+                  hari_ke = EXCLUDED.hari_ke,
+                  tanggal = EXCLUDED.tanggal,
+                  nama_menu = EXCLUDED.nama_menu,
+                  tkpi_id = EXCLUDED.tkpi_id,
+                  nama_bahan = EXCLUDED.nama_bahan,
+                  berat_bb = EXCLUDED.berat_bb,
+                  satuan_po = EXCLUDED.satuan_po,
+                  harga_satuan = EXCLUDED.harga_satuan,
+                  formula = EXCLUDED.formula,
+                  bdd = EXCLUDED.bdd,
+                  buffer_pct = EXCLUDED.buffer_pct,
+                  bumbu_pct = EXCLUDED.bumbu_pct,
+                  updated_at = now()`,
+                [
+                  id,
+                  userId,
+                  sppgProfileId,
+                  hariKe,
+                  tanggal,
+                  jenisMenu,
+                  g.label,
+                  g.porsi,
+                  clampStr(fc.namaMenu, 240),
+                  clampStr(b.tkpiId, 120),
+                  namaBahan || "Bahan",
+                  toSafeNum(b.beratBB ?? b.berat ?? b.gram, 0, 0, 100_000),
+                  clampStr(b.satuan || "KG", 32, "KG"),
+                  toSafeNum(b.hargaSatuan, 0, 0, 99_999_999),
+                  formula,
+                  toSafeNum(b.bdd, 100, 0, 100),
+                  toSafeNum(fc.bufferPct, 2.5, 0, 100),
+                  toSafeNum(fc.bumbuPct, 10, 0, 100),
+                ]
+              );
+              projectedRows += 1;
+            }
+          }
+        }
+      }
+
+      // --- PO BAHAN & NOTA LOGISTIK ---
+      if (part.panel === "nota") {
+        const mapObj = (obj.savedItemsByKey || obj.unmappedSavedItemsByKey || {}) as Record<
+          string,
+          any[]
+        >;
+        const tanggalPo =
+          toIsoDateOrNull(part.dateKey) || new Date().toISOString().slice(0, 10);
+        for (const [sheetKey, rows] of Object.entries(mapObj)) {
+          if (!Array.isArray(rows)) continue;
+          for (let idx = 0; idx < rows.length; idx++) {
+            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            const r = rows[idx];
+            if (!r || typeof r !== "object") continue;
+            const namaBahan = clampStr(r.namaBahan || r.nama || r.uraian || "", 240).trim();
+            if (!namaBahan) continue;
+            const jumlah = toSafeNum(r.jumlah ?? r.qty ?? r.kebutuhan, 0, 0, 1_000_000);
+            const hargaSatuan = toSafeNum(r.hargaSatuan ?? r.harga, 0, 0, 99_999_999);
+            const totalHarga = toSafeNum(r.totalHarga ?? jumlah * hargaSatuan, 0, 0, 999_999_999);
+            const id = makeSafeId("po", [userId, sheetKey, r.id || idx]);
+            await sql.query(
+              `INSERT INTO po_bahan (
+                id, user_id, sppg_profile_id, nomor_po, tanggal_po, nama_sheet,
+                nama_pemasok, kontak_pemasok, kategori_bahan, nama_bahan, jumlah,
+                satuan, harga_satuan, total_harga, status_po, keterangan, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft',$15,now())
+              ON CONFLICT (id) DO UPDATE SET
+                sppg_profile_id = EXCLUDED.sppg_profile_id,
+                tanggal_po = EXCLUDED.tanggal_po,
+                nama_pemasok = EXCLUDED.nama_pemasok,
+                nama_bahan = EXCLUDED.nama_bahan,
+                jumlah = EXCLUDED.jumlah,
+                satuan = EXCLUDED.satuan,
+                harga_satuan = EXCLUDED.harga_satuan,
+                total_harga = EXCLUDED.total_harga,
+                keterangan = EXCLUDED.keterangan,
+                updated_at = now()`,
+              [
+                id,
+                userId,
+                sppgProfileId,
+                clampStr(r.nomorPo || `PO-${tanggalPo}`, 80),
+                tanggalPo,
+                clampStr(sheetKey, 160, "Nota Pesanan Harian"),
+                clampStr(r.namaPemasok || r.supplier, 200),
+                clampStr(r.kontakPemasok || r.kontak, 80),
+                clampStr(r.kategori || "Bahan Utama", 120, "Bahan Utama"),
+                namaBahan,
+                jumlah,
+                clampStr(r.satuan || "KG", 32, "KG"),
+                hargaSatuan,
+                totalHarga,
+                clampStr(r.keterangan || r.catatan, 300),
+              ]
+            );
+            projectedRows += 1;
+          }
+        }
+      }
+
+      // --- MENU IKSS ---
+      if (part.panel === "ikss" && part.kind === "panel_date") {
+        const overrides = (obj.dayOverrides || {}) as Record<string, any>;
+        const posts = (obj.dailyPosts || {}) as Record<string, any>;
+        const keys = Array.from(new Set([...Object.keys(overrides), ...Object.keys(posts)]));
+        const tanggalDefault = toIsoDateOrNull(part.dateKey);
+        for (const k of keys) {
+          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          const ov = overrides[k] || {};
+          const po = posts[k] || {};
+          const [groupKeyRaw, dayPart] = k.split("__day_");
+          const hariKe = Math.max(1, toSafeInt(dayPart, 1, 1, 366));
+          const id = makeSafeId("ikss", [userId, k]);
+          const postedAt = po.postedAt && !Number.isNaN(Date.parse(po.postedAt)) ? po.postedAt : null;
+          await sql.query(
+            `INSERT INTO menu_ikss (
+              id, user_id, sppg_profile_id, group_key, hari_ke, tanggal,
+              nama_menu, jumlah_manfaat, energi_kkal, protein_g, lemak_g, kh_g, serat_g,
+              posted, posted_at, caption, updated_at
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now())
+            ON CONFLICT (id) DO UPDATE SET
+              sppg_profile_id = EXCLUDED.sppg_profile_id,
+              tanggal = EXCLUDED.tanggal,
+              nama_menu = EXCLUDED.nama_menu,
+              jumlah_manfaat = EXCLUDED.jumlah_manfaat,
+              energi_kkal = EXCLUDED.energi_kkal,
+              protein_g = EXCLUDED.protein_g,
+              lemak_g = EXCLUDED.lemak_g,
+              kh_g = EXCLUDED.kh_g,
+              serat_g = EXCLUDED.serat_g,
+              posted = EXCLUDED.posted,
+              posted_at = EXCLUDED.posted_at,
+              caption = EXCLUDED.caption,
+              updated_at = now()`,
+            [
+              id,
+              userId,
+              sppgProfileId,
+              clampStr(groupKeyRaw || "sd_besar", 100, "sd_besar"),
+              hariKe,
+              toIsoDateOrNull(ov.tanggal) || tanggalDefault,
+              clampStr(po.customMenuName || ov.namaMenu, 260),
+              toSafeInt(ov.jumlahManfaat),
+              toSafeNum(ov.energi, 0, 0, 20_000),
+              toSafeNum(ov.protein, 0, 0, 2_000),
+              toSafeNum(ov.lemak, 0, 0, 2_000),
+              toSafeNum(ov.kh, 0, 0, 5_000),
+              toSafeNum(ov.serat, 0, 0, 1_000),
+              Boolean(po.posted),
+              postedAt,
+              clampStr(po.caption, 500),
+            ]
+          );
+          projectedRows += 1;
+        }
+      }
+
+      // --- FORM SOP ---
+      if (part.panel === "sop" && part.kind === "panel_date") {
+        const mapKeyToSubTab: Array<[string, string]> = [
+          ["organoleptikByDate", "organoleptik"],
+          ["pemorsianByDate", "pemorsian"],
+          ["sampelByDate", "sampel"],
+          ["penyimpananByDate", "penyimpanan"],
+          ["suhuMasakByDate", "suhu_masak"],
+          ["pendinginanByDate", "pendinginan"],
+          ["suhuOmprengByDate", "suhu_ompreng"],
+        ];
+        const tanggal = toIsoDateOrNull(part.dateKey);
+        for (const [mapKey, subTab] of mapKeyToSubTab) {
+          if (!ALLOWED_SOP_SUBTABS.has(subTab)) continue;
+          const entries = obj[mapKey];
+          if (!entries || typeof entries !== "object") continue;
+          for (const [entryKey, val] of Object.entries(entries)) {
+            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            if (!val || typeof val !== "object") continue;
+            const rec = val as Record<string, any>;
+            const id = makeSafeId("sop", [userId, subTab, entryKey]);
+            await sql.query(
+              `INSERT INTO form_sop (
+                id, user_id, sppg_profile_id, sub_tab, tanggal, kelompok_sasaran,
+                nama_hidangan_menu, status_hasil, petugas, payload, updated_at
+              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,now())
+              ON CONFLICT (id) DO UPDATE SET
+                sppg_profile_id = EXCLUDED.sppg_profile_id,
+                tanggal = EXCLUDED.tanggal,
+                kelompok_sasaran = EXCLUDED.kelompok_sasaran,
+                nama_hidangan_menu = EXCLUDED.nama_hidangan_menu,
+                status_hasil = EXCLUDED.status_hasil,
+                petugas = EXCLUDED.petugas,
+                payload = EXCLUDED.payload,
+                updated_at = now()`,
+              [
+                id,
+                userId,
+                sppgProfileId,
+                subTab,
+                tanggal,
+                clampStr(rec.kelompokSasaranLabel, 200),
+                clampStr(rec.namaMakanan || rec.namaHidangan || rec.siklusMenu, 260),
+                clampStr(rec.kesimpulan || rec.kondisi || "OK", 60, "OK"),
+                clampStr(rec.namaPemeriksa || rec.namaPetugas || rec.petugas, 180),
+                JSON.stringify(rec).slice(0, 60_000),
+              ]
+            );
+            projectedRows += 1;
+          }
+        }
+      }
+
+      // --- ARSIP DOKUMEN ---
+      if (part.panel === "arsip" && part.kind === "panel_item" && part.partitionId.startsWith("arsip_d_")) {
+        const source = obj.source === "sop" ? "sop" : "ikss";
+        const id = makeSafeId("ars", [userId, obj.id || part.partitionId]);
+        await sql.query(
+          `INSERT INTO arsip_dokumen (
+            id, user_id, source, sub_type, title, periode_label, sasaran_summary,
+            is_auto_archive, payload, updated_at
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,now())
+          ON CONFLICT (id) DO UPDATE SET
+            source = EXCLUDED.source,
+            sub_type = EXCLUDED.sub_type,
+            title = EXCLUDED.title,
+            periode_label = EXCLUDED.periode_label,
+            sasaran_summary = EXCLUDED.sasaran_summary,
+            is_auto_archive = EXCLUDED.is_auto_archive,
+            payload = EXCLUDED.payload,
+            updated_at = now()`,
+          [
+            id,
+            userId,
+            source,
+            clampStr(obj.subType, 80),
+            clampStr(obj.title || "Arsip Dokumen", 260, "Arsip Dokumen"),
+            clampStr(obj.periodeLabel, 120),
+            clampStr(obj.sasaranSummary, 300),
+            Boolean(obj.isAutoArchive),
+            JSON.stringify(obj).slice(0, 120_000),
+          ]
+        );
+        projectedRows += 1;
+      }
+    } catch (err) {
+      console.warn(
+        `[Neon] Project ${part.panel} warning:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  return { projectedRows, sppgProfileId };
+}
+
+export async function deletePartitionsFromNeon(
+  userId: string,
+  deletedPartitionIds: string[]
+): Promise<{ ok: boolean; deletedCount: number }> {
+  if (!isNeonConfigured() || !SAFE_ID_PATTERN.test(userId)) {
+    return { ok: false, deletedCount: 0 };
+  }
+  const cleanIds = Array.from(
+    new Set(
+      (deletedPartitionIds || [])
+        .map((id) => String(id || "").trim())
+        .filter((id) => SAFE_ID_PATTERN.test(id))
+    )
+  ).slice(0, 100);
+  if (cleanIds.length === 0) return { ok: true, deletedCount: 0 };
+
+  try {
+    await ensureNeonSchemaReady();
+    const sql = getSqlClient();
+    let deletedCount = 0;
+    for (const pid of cleanIds) {
+      await sql.query(
+        `DELETE FROM workspace_partitions WHERE user_id = $1 AND partition_id = $2`,
+        [userId, pid]
+      );
+      deletedCount += 1;
+    }
+    return { ok: true, deletedCount };
+  } catch (err) {
+    console.warn(
+      "[Neon] Delete partitions warning:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return { ok: false, deletedCount: 0 };
+  }
+}
+
+export async function syncPartitionsToNeon(
+  userId: string,
+  partitions: NeonPartitionInput[],
+  userMeta?: {
+    email?: string;
+    displayName?: string;
+    namaSPPG?: string;
+    role?: "USER" | "ADMIN";
+    deletedPartitionIds?: string[];
+  }
+): Promise<{
+  ok: boolean;
+  syncedCount: number;
+  projectedRows: number;
+  error?: string;
+}> {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      syncedCount: 0,
+      projectedRows: 0,
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server.",
+    };
+  }
+  if (!SAFE_ID_PATTERN.test(userId)) {
+    return {
+      ok: false,
+      syncedCount: 0,
+      projectedRows: 0,
+      error: "Identitas pengguna tidak valid.",
+    };
+  }
+
+  return enqueueUserNeonTask(userId, async () => {
+    let syncedCount = 0;
+    let projectedRows = 0;
+
+    try {
+      const schemaOk = await withNeonRetry(() => ensureNeonSchemaReady());
+      if (!schemaOk) {
+        const msg = "Gagal menyiapkan tabel otomatis di Neon. Periksa DATABASE_URL dan pastikan branch sedang aktif.";
+        recordNeonMirrorFailure(msg);
+        return { ok: false, syncedCount: 0, projectedRows: 0, error: msg };
+      }
+
+      const sql = getSqlClient();
+      await ensureNeonUser({
+        userId,
+        email: userMeta?.email,
+        displayName: userMeta?.displayName,
+        role: userMeta?.role,
+      });
+
+      for (const item of partitions) {
+        const partitionId = String(item.partitionId || "").trim();
+        const panel = String(item.panel || "").trim();
+        const kind = ALLOWED_KINDS.has(String(item.kind || ""))
+          ? String(item.kind)
+          : "panel_base";
+        const dataStr =
+          typeof item.data === "string" ? item.data : JSON.stringify(item.data ?? {});
+        if (!SAFE_ID_PATTERN.test(partitionId)) continue;
+        if (!ALLOWED_PANELS.has(panel)) continue;
+        if (Buffer.byteLength(dataStr, "utf8") > MAX_PARTITION_BYTES) continue;
+
+        await withNeonRetry(() =>
+          sql.query(
+            `INSERT INTO workspace_partitions (
+              user_id, partition_id, panel, kind, date_key, data, tx_id, tx_revision, writer_id, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
+            ON CONFLICT (user_id, partition_id) DO UPDATE SET
+              panel = EXCLUDED.panel,
+              kind = EXCLUDED.kind,
+              date_key = EXCLUDED.date_key,
+              data = EXCLUDED.data,
+              tx_id = EXCLUDED.tx_id,
+              tx_revision = EXCLUDED.tx_revision,
+              writer_id = EXCLUDED.writer_id,
+              updated_at = now()`,
+            [
+              userId,
+              partitionId,
+              panel,
+              kind,
+              item.dateKey ? String(item.dateKey).slice(0, 16) : null,
+              dataStr,
+              item.txId ? String(item.txId).slice(0, 64) : null,
+              Number.isFinite(item.txRevision)
+                ? Math.max(0, Math.floor(Number(item.txRevision)))
+                : 0,
+              item.writerId ? String(item.writerId).slice(0, 64) : null,
+            ]
+          )
+        );
+        syncedCount += 1;
+      }
+
+      if (userMeta?.deletedPartitionIds?.length) {
+        await deletePartitionsFromNeon(userId, userMeta.deletedPartitionIds);
+      }
+
+      // Automatically project structured data into the dedicated Neon module tables
+      const projRes = await projectPartitionsToRelationalTables(
+        sql,
+        userId,
+        partitions,
+        userMeta?.namaSPPG
+      );
+      projectedRows = projRes.projectedRows;
+
+      recordNeonMirrorSuccess(syncedCount);
+      return { ok: true, syncedCount, projectedRows };
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "Gagal menyimpan partisi ke Neon.";
+      console.error("[Neon] Sync partitions failed:", errMsg);
+      const safeErr =
+        "Gagal menyimpan partisi ke Neon. Pastikan DATABASE_URL valid dan branch aktif.";
+      recordNeonMirrorFailure(safeErr);
+      return {
+        ok: false,
+        syncedCount,
+        projectedRows,
+        error: safeErr,
+      };
+    }
+  });
+}
+
+export async function loadWorkspaceFromNeon(userId: string): Promise<{
+  ok: boolean;
+  partitions: Array<{
+    partitionId: string;
+    userId: string;
+    ownerEmail: string;
+    panel: string;
+    kind: string;
+    dateKey: string | null;
+    data: string;
+    updatedAt: string;
+  }>;
+  error?: string;
+}> {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      partitions: [],
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server.",
+    };
+  }
+  if (!SAFE_ID_PATTERN.test(userId)) {
+    return { ok: false, partitions: [], error: "Identitas pengguna tidak valid." };
+  }
+  try {
+    await withNeonRetry(() => ensureNeonSchemaReady());
+    const sql = getSqlClient();
+    const rows = (await withNeonRetry(() =>
+      sql.query(
+        `SELECT wp.partition_id, wp.user_id, u.email AS owner_email,
+                wp.panel, wp.kind, wp.date_key, wp.data, wp.updated_at
+         FROM workspace_partitions wp
+         INNER JOIN users u ON u.id = wp.user_id
+         WHERE wp.user_id = $1
+         ORDER BY wp.updated_at DESC`,
+        [userId]
+      )
+    )) as Array<{
+      partition_id: string;
+      user_id: string;
+      owner_email: string;
+      panel: string;
+      kind: string;
+      date_key: string | null;
+      data: string;
+      updated_at: string;
+    }>;
+    return {
+      ok: true,
+      partitions: rows.map((r) => ({
+        partitionId: r.partition_id,
+        userId: r.user_id,
+        ownerEmail: r.owner_email || "",
+        panel: r.panel,
+        kind: r.kind,
+        dateKey: r.date_key,
+        data: r.data,
+        updatedAt: String(r.updated_at),
+      })),
+    };
+  } catch (err) {
+    console.error("[Neon] Load workspace failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      partitions: [],
+      error: "Gagal memuat data dari Neon PostgreSQL.",
+    };
+  }
+}
+
+export async function resetNeonUserData(params: {
+  userId: string;
+  resetAllUsers: boolean;
+}): Promise<{ ok: boolean; clearedTables: number; error?: string }> {
+  if (!isNeonConfigured()) {
+    return { ok: false, clearedTables: 0, error: "DATABASE_URL belum diatur di server." };
+  }
+  try {
+    const sql = getSqlClient();
+    const existingRows = (await sql.query(
+      `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`
+    )) as Array<{ table_name: string }>;
+    const existingSet = new Set(existingRows.map((r) => String(r.table_name)));
+
+    let clearedTables = 0;
+    for (const table of USER_DATA_TABLES) {
+      if (!existingSet.has(table)) continue;
+      if (params.resetAllUsers) {
+        await sql.query(`TRUNCATE TABLE ${table} CASCADE`);
+      } else {
+        await sql.query(`DELETE FROM ${table} WHERE user_id = $1`, [params.userId]);
+      }
+      clearedTables += 1;
+    }
+    return { ok: true, clearedTables };
+  } catch (err) {
+    console.error("[Neon] Reset user data failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      clearedTables: 0,
+      error: "Gagal mereset data pengguna di Neon PostgreSQL.",
+    };
+  }
+}
+
+export async function listNeonComments(userId: string): Promise<{
+  ok: boolean;
+  comments: Array<{
+    id: string;
+    userId: string;
+    comment: string;
+    authorName: string;
+    authorEmail: string;
+    createdAt: string;
+    createdAtMs: number;
+  }>;
+  error?: string;
+}> {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      comments: [],
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server.",
+    };
+  }
+  if (!SAFE_ID_PATTERN.test(userId)) {
+    return { ok: false, comments: [], error: "Identitas pengguna tidak valid." };
+  }
+  try {
+    await withNeonRetry(() => ensureNeonSchemaReady());
+    const sql = getSqlClient();
+    const rows = (await withNeonRetry(() =>
+      sql.query(
+        `SELECT c.id, c.user_id, c.comment,
+                COALESCE(NULLIF(c.author_name, ''), u.display_name, '') AS author_name,
+                COALESCE(NULLIF(c.author_email, ''), u.email, '') AS author_email,
+                c.created_at, c.created_at_ms
+         FROM comments c
+         INNER JOIN users u ON u.id = c.user_id
+         WHERE c.user_id = $1
+         ORDER BY c.created_at_ms DESC
+         LIMIT 50`,
+        [userId]
+      )
+    )) as Array<{
+      id: string;
+      user_id: string;
+      comment: string;
+      author_name: string;
+      author_email: string;
+      created_at: string;
+      created_at_ms: string | number;
+    }>;
+    return {
+      ok: true,
+      comments: rows.map((r) => ({
+        id: r.id,
+        userId: r.user_id,
+        comment: r.comment,
+        authorName: r.author_name,
+        authorEmail: r.author_email,
+        createdAt: String(r.created_at),
+        createdAtMs: Number(r.created_at_ms || 0),
+      })),
+    };
+  } catch (err) {
+    console.error("[Neon] List comments failed:", err instanceof Error ? err.message : String(err));
+    return { ok: false, comments: [], error: "Gagal memuat komentar dari Neon PostgreSQL." };
+  }
+}
+
+export async function insertNeonComment(params: {
+  id?: string;
+  userId: string;
+  comment: string;
+  authorName?: string;
+  authorEmail?: string;
+  role?: "USER" | "ADMIN";
+  createdAtMs?: number;
+}): Promise<{ ok: boolean; id?: string; error?: string }> {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server.",
+    };
+  }
+  if (!SAFE_ID_PATTERN.test(params.userId)) {
+    return { ok: false, error: "Identitas pengguna tidak valid." };
+  }
+  const cleanComment = String(params.comment || "").trim();
+  if (!cleanComment || cleanComment.length > MAX_COMMENT_LENGTH) {
+    return { ok: false, error: `Komentar harus 1–${MAX_COMMENT_LENGTH} karakter.` };
+  }
+  const safeId =
+    params.id && SAFE_ID_PATTERN.test(params.id)
+      ? params.id
+      : `cmt_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const createdMs = Number.isFinite(params.createdAtMs)
+    ? Math.max(0, Math.floor(Number(params.createdAtMs)))
+    : Date.now();
+  try {
+    await withNeonRetry(() => ensureNeonSchemaReady());
+    await ensureNeonUser({
+      userId: params.userId,
+      email: params.authorEmail,
+      displayName: params.authorName,
+      role: params.role,
+    });
+    const sql = getSqlClient();
+    await withNeonRetry(() =>
+      sql.query(
+        `INSERT INTO comments (id, user_id, comment, author_name, author_email, created_at, created_at_ms)
+         VALUES ($1, $2, $3, $4, $5, now(), $6)
+         ON CONFLICT (id) DO UPDATE SET
+           comment = EXCLUDED.comment,
+           author_name = EXCLUDED.author_name,
+           author_email = EXCLUDED.author_email`,
+        [
+          safeId,
+          params.userId,
+          cleanComment,
+          String(params.authorName || "").slice(0, 160),
+          String(params.authorEmail || "").slice(0, 256),
+          createdMs,
+        ]
+      )
+    );
+    return { ok: true, id: safeId };
+  } catch (err) {
+    console.error("[Neon] Insert comment failed:", err instanceof Error ? err.message : String(err));
+    return { ok: false, error: "Gagal menyimpan komentar ke Neon PostgreSQL." };
+  }
+}
+
+export async function deleteNeonComment(params: {
+  userId: string;
+  commentId: string;
+}): Promise<{ ok: boolean; error?: string }> {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server.",
+    };
+  }
+  if (!SAFE_ID_PATTERN.test(params.userId) || !SAFE_ID_PATTERN.test(params.commentId)) {
+    return { ok: false, error: "ID komentar atau pengguna tidak valid." };
+  }
+  try {
+    await withNeonRetry(() => ensureNeonSchemaReady());
+    const sql = getSqlClient();
+    await withNeonRetry(() =>
+      sql.query(
+        `DELETE FROM comments WHERE id = $1 AND user_id = $2`,
+        [params.commentId, params.userId]
+      )
+    );
+    return { ok: true };
+  } catch (err) {
+    console.error("[Neon] Delete comment failed:", err instanceof Error ? err.message : String(err));
+    return { ok: false, error: "Gagal menghapus komentar dari Neon PostgreSQL." };
+  }
+}

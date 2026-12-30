@@ -3,6 +3,8 @@ import {
   User, 
   GoogleAuthProvider,
   signInWithPopup, 
+  signInWithRedirect,
+  getRedirectResult,
   signOut, 
   onAuthStateChanged 
 } from "firebase/auth";
@@ -948,11 +950,34 @@ export interface OtpDispatchResult {
   namaSPPG: string;
 }
 
+const AUTH_REDIRECT_GUARD_KEY = "sisper_auth_redirect_once";
+
+export const isEmbeddedInIframe = (): boolean => {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.self !== window.top;
+  } catch {
+    return true;
+  }
+};
+
+export const buildNewTabGoogleAuthUrl = (): string => {
+  if (typeof window === "undefined") return "#";
+  try {
+    const url = new URL(window.location.href);
+    url.searchParams.set("authRedirect", "1");
+    return url.toString();
+  } catch {
+    return window.location.href;
+  }
+};
+
 interface AuthContextType {
   user: User | null;
   userProfile: any | null;
   loading: boolean;
   signInWithGoogle: (options?: { forceNewPopup?: boolean }) => Promise<void>;
+  signInWithGoogleRedirect: () => Promise<void>;
   cancelPendingGoogleSignIn: () => void;
   signOutUser: () => Promise<void>;
   isCloudActive: boolean;
@@ -1977,6 +2002,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
           try {
             if (currentUser) {
+              try {
+                sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+              } catch {}
               setCloudCommitState((prev) =>
                 prev.authExpired
                   ? { ...prev, authExpired: false, lastError: null, status: "idle" }
@@ -2026,6 +2054,149 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (typeof unsubscribe === "function") {
         unsubscribe();
       }
+    };
+  }, []);
+
+  // Complete Google Sign-In redirect results & support one-shot ?authRedirect=1 when opened in a new top-level tab
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (getIsDriveConnecting() || getIsSheetsConnecting()) return;
+    if (safeStorageGet("custom_logged_in_uid") === DEMO_UID) return;
+
+    let cancelled = false;
+    const embedded = isEmbeddedInIframe();
+    let shouldAutoRedirect = false;
+
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get("authRedirect") === "1") {
+        shouldAutoRedirect = true;
+        url.searchParams.delete("authRedirect");
+        window.history.replaceState({}, document.title, url.toString());
+      }
+    } catch {}
+
+    const handleRedirectAuth = async () => {
+      try {
+        const cred = await getRedirectResult(auth);
+        if (cancelled) return;
+        if (cred?.user) {
+          try {
+            sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+          } catch {}
+          setAuthError(null);
+          try {
+            const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
+            if (oauthCred?.idToken) {
+              void exchangeGoogleIdTokenForSupabaseSession(oauthCred.idToken).catch(() => {});
+            }
+          } catch {}
+          const cached = readCachedUserProfile(cred.user.uid, cred.user.email);
+          if (cached) {
+            updateSession(cred.user, cached);
+            fetchUserProfile(cred.user, { force: true }).catch(() => {});
+          } else {
+            setUser(cred.user);
+            await fetchWithTimeout(
+              fetchUserProfile(cred.user, { force: true }).catch(() => {}),
+              3500,
+              undefined
+            );
+          }
+          return;
+        }
+      } catch (error: any) {
+        if (cancelled) return;
+        try {
+          sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+        } catch {}
+        const code = error?.code || "";
+        const rawMsg = error?.message || String(error);
+        if (code === "auth/unauthorized-domain" || rawMsg.includes("unauthorized-domain")) {
+          const freshDomainInfo = await checkFirebaseAuthorizedDomain(true).catch(() => null);
+          if (freshDomainInfo) {
+            setDomainAuthInfo({ ...freshDomainInfo, isAuthorized: false, checked: true });
+          } else {
+            setDomainAuthInfo((prev) => ({ ...prev, isAuthorized: false, checked: true }));
+          }
+          setAuthError("UNAUTHORIZED_DOMAIN");
+        } else if (code === "auth/network-request-failed" || rawMsg.includes("network-request-failed")) {
+          console.warn("Google Sign-In redirect network issue:", code || rawMsg);
+          setAuthError("NETWORK_AUTH_ERROR");
+        } else if (code === "auth/popup-blocked") {
+          setAuthError("IFRAME_BLOCKED");
+        } else if (code === "auth/operation-not-allowed") {
+          setAuthError(
+            "Metode masuk Google belum diaktifkan pada proyek Firebase Authentication. Aktifkan Google di Firebase Console → Authentication → Sign-in method."
+          );
+        } else if (
+          code === "auth/internal-error" ||
+          code === "auth/firebase-app-check-token-is-invalid" ||
+          rawMsg.toLowerCase().includes("internal-error") ||
+          rawMsg.toLowerCase().includes("app check")
+        ) {
+          const freshAppCheck = await checkFirebaseAuthAppCheckStatus(true).catch(() => null);
+          if (freshAppCheck) {
+            setAppCheckStatus(freshAppCheck);
+          }
+          setAuthError(freshAppCheck?.appCheckEnforced ? "APP_CHECK_REQUIRED" : "INTERNAL_AUTH_ERROR");
+        } else {
+          console.warn("Google Sign-In redirect result error:", code || rawMsg);
+          setAuthError(rawMsg);
+        }
+        return;
+      }
+
+      if (!shouldAutoRedirect || cancelled) return;
+
+      if (embedded) {
+        setAuthError("IFRAME_BLOCKED");
+        return;
+      }
+
+      try {
+        if (sessionStorage.getItem(AUTH_REDIRECT_GUARD_KEY) === "1") {
+          return;
+        }
+      } catch {}
+
+      try {
+        if (typeof auth.authStateReady === "function") {
+          await fetchWithTimeout(auth.authStateReady(), 2000, undefined);
+        }
+      } catch {}
+
+      if (cancelled || auth.currentUser) return;
+
+      try {
+        sessionStorage.setItem(AUTH_REDIRECT_GUARD_KEY, "1");
+        clearDriveSession();
+        clearPerUserWorksheetStorage();
+        safeStorageRemove(DEMO_EXPIRES_KEY);
+        safeStorageRemove("custom_logged_in_uid");
+        setDemoNotice(null);
+        setAuthError(null);
+        await signInWithRedirect(auth, googleAuthProvider);
+      } catch (redirectErr: any) {
+        try {
+          sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+        } catch {}
+        const code = redirectErr?.code || "";
+        const rawMsg = redirectErr?.message || String(redirectErr);
+        console.warn("Google auto-redirect sign-in error:", code || rawMsg);
+        if (code === "auth/network-request-failed" || rawMsg.includes("network-request-failed")) {
+          setAuthError("NETWORK_AUTH_ERROR");
+        } else if (code === "auth/unauthorized-domain" || rawMsg.includes("unauthorized-domain")) {
+          setAuthError("UNAUTHORIZED_DOMAIN");
+        } else {
+          setAuthError(rawMsg);
+        }
+      }
+    };
+
+    void handleRedirectAuth();
+    return () => {
+      cancelled = true;
     };
   }, []);
 
@@ -2714,6 +2885,40 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     googleSignInPromiseRef.current = null;
   };
 
+  const signInWithGoogleRedirect = async () => {
+    if (isEmbeddedInIframe()) {
+      setAuthError("IFRAME_BLOCKED");
+      return;
+    }
+    try {
+      clearDriveSession();
+      clearPerUserWorksheetStorage();
+      safeStorageRemove(DEMO_EXPIRES_KEY);
+      safeStorageRemove("custom_logged_in_uid");
+      setDemoNotice(null);
+      setAuthError(null);
+      try {
+        sessionStorage.setItem(AUTH_REDIRECT_GUARD_KEY, "1");
+      } catch {}
+      await signInWithRedirect(auth, googleAuthProvider);
+    } catch (error: any) {
+      try {
+        sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+      } catch {}
+      const code = error?.code || "";
+      const rawMsg = error?.message || String(error);
+      if (code === "auth/unauthorized-domain" || rawMsg.includes("unauthorized-domain")) {
+        setAuthError("UNAUTHORIZED_DOMAIN");
+      } else if (code === "auth/network-request-failed" || rawMsg.includes("network-request-failed")) {
+        setAuthError("NETWORK_AUTH_ERROR");
+      } else if (code === "auth/popup-blocked") {
+        setAuthError("IFRAME_BLOCKED");
+      } else {
+        setAuthError(rawMsg);
+      }
+    }
+  };
+
   const signInWithGoogle = async (options?: { forceNewPopup?: boolean }) => {
     if (!options?.forceNewPopup && googleSignInPromiseRef.current) {
       return googleSignInPromiseRef.current;
@@ -2793,13 +2998,24 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           // A newer popup request superseded the previous one or browser cancelled duplicate popup; prompt cleanly without console.error.
           friendlyError =
             "Permintaan jendela login Google sebelumnya dibatalkan. Silakan klik kembali tombol Masuk dengan Email Google Anda.";
+        } else if (code === "auth/popup-blocked") {
+          if (!isEmbeddedInIframe()) {
+            // Outside an iframe, automatically fall back to full-page redirect login
+            console.warn("Google Sign-In popup blocked in top-level tab; falling back to redirect.");
+            try {
+              sessionStorage.setItem(AUTH_REDIRECT_GUARD_KEY, "1");
+            } catch {}
+            await signInWithRedirect(auth, googleAuthProvider);
+            return;
+          }
+          console.warn("Google Sign-In popup blocked inside embedded iframe:", code || rawMsg);
+          friendlyError = "IFRAME_BLOCKED";
         } else if (
-          code === "auth/popup-blocked" ||
           code === "auth/network-request-failed" ||
           rawMsg.includes("network-request-failed")
         ) {
-          console.warn("Google Sign-In popup blocked/network issue:", code || rawMsg);
-          friendlyError = "IFRAME_BLOCKED";
+          console.warn("Google Sign-In network issue:", code || rawMsg);
+          friendlyError = "NETWORK_AUTH_ERROR";
         } else if (
           code === "auth/internal-error" ||
           code === "auth/firebase-app-check-token-is-invalid" ||
@@ -2916,6 +3132,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       clearDriveSession();
       clearSheetsSession();
       void signOutSupabaseSession().catch(() => {});
+      try {
+        sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
+      } catch {}
       safeStorageRemove(DEMO_EXPIRES_KEY);
       safeStorageRemove("simulated_user_email");
       safeStorageRemove("custom_logged_in_uid");
@@ -5871,6 +6090,7 @@ const removeDeletedTenantEmail = (email: string) => {
       userProfile,
       loading,
       signInWithGoogle,
+      signInWithGoogleRedirect,
       cancelPendingGoogleSignIn,
       signOutUser,
       isCloudActive,

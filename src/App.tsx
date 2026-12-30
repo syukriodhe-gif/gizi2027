@@ -145,6 +145,8 @@ import {
   isWithinUserAccessWindow,
   clearPerUserWorksheetStorage,
   clearCloudPayloadCacheForUser,
+  isEmbeddedInIframe,
+  buildNewTabGoogleAuthUrl,
 } from "./context/AuthContext.tsx";
 import {
   auth,
@@ -1138,6 +1140,7 @@ export default function App() {
     loadSpecificPartitionsFromCloud,
     loadAllLegacyStatesFromCloud,
     signInWithGoogle,
+    signInWithGoogleRedirect,
     cancelPendingGoogleSignIn,
     signOutUser,
     updateOwnProfileDetails,
@@ -8204,7 +8207,10 @@ export default function App() {
   // If user is not logged in, show clean Email Google Login screen (no password / registration tabs)
   if (!user) {
     const isIframeBlocked = authError === "IFRAME_BLOCKED";
+    const isNetworkAuthError = authError === "NETWORK_AUTH_ERROR";
     const isInternalAuthError = authError === "INTERNAL_AUTH_ERROR";
+    const isEmbeddedIframe = isEmbeddedInIframe();
+    const newTabAuthUrl = buildNewTabGoogleAuthUrl();
     const isUnauthorizedDomain =
       authError === "UNAUTHORIZED_DOMAIN" ||
       (domainAuthInfo.checked && !domainAuthInfo.isAuthorized);
@@ -8537,9 +8543,11 @@ export default function App() {
                       <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                       <span className="font-semibold leading-relaxed">
                         {isIframeBlocked
-                          ? "Browser memblokir jendela login Google di tampilan tertanam. Silakan buka aplikasi di tab baru agar Anda dapat memilih email Google Anda."
+                          ? "Browser memblokir jendela login Google di tampilan tertanam. Klik tombol di bawah untuk membuka tab baru dan langsung memilih email Google Anda — data tetap aman."
+                          : isNetworkAuthError
+                          ? "Koneksi ke layanan login Google gagal (auth/network-request-failed). Periksa koneksi internet Anda atau matikan sementara pemblokir iklan/firewall."
                           : isInternalAuthError
-                          ? "Layanan autentikasi Google gagal dimuat di browser ini (auth/internal-error). Matikan sementara pemblokir skrip/iklan atau klik 'Buka Aplikasi di Tab Baru' lalu coba masuk kembali."
+                          ? "Layanan autentikasi Google gagal dimuat di browser ini (auth/internal-error). Matikan sementara pemblokir skrip/iklan atau buka aplikasi di tab baru lalu coba masuk kembali."
                           : authError}
                       </span>
                     </div>
@@ -8551,16 +8559,27 @@ export default function App() {
                       Tutup
                     </button>
                   </div>
-                  {(isIframeBlocked || isInternalAuthError) && (
-                    <a
-                      href={typeof window !== "undefined" ? window.location.href : "#"}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#112461] hover:bg-[#193382] text-white font-bold rounded-xl text-xs transition"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Buka Aplikasi di Tab Baru</span>
-                    </a>
+                  {(isIframeBlocked || isNetworkAuthError || isInternalAuthError) && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <a
+                        href={newTabAuthUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#112461] hover:bg-[#193382] text-white font-bold rounded-xl text-xs transition"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Buka di Tab Baru &amp; Pilih Email Google</span>
+                      </a>
+                      {!isEmbeddedIframe && (
+                        <button
+                          type="button"
+                          onClick={() => void signInWithGoogleRedirect()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-slate-50 text-[#112461] border border-indigo-200 font-bold rounded-xl text-xs transition cursor-pointer"
+                        >
+                          <span>Masuk via Redirect</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -8611,6 +8630,20 @@ export default function App() {
                       Batalkan &amp; Coba Lagi
                     </button>
                   </div>
+                )}
+                {isEmbeddedIframe && !authError && (
+                  <p className="text-[11px] text-slate-600 text-center bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 leading-snug">
+                    Sedang di tampilan tertanam?{" "}
+                    <a
+                      href={newTabAuthUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 font-bold text-[#112461] hover:underline"
+                    >
+                      <span>Buka di tab baru &amp; pilih email Google</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
+                  </p>
                 )}
                 <p className="text-[11px] text-slate-500 text-center">
                   Pilih akun Gmail pribadi Anda — tanpa perlu membuat atau mengingat kata sandi.
@@ -11441,7 +11474,9 @@ export default function App() {
               <div className="space-y-4 text-slate-600 text-xs leading-relaxed">
                 <p>
                   {authError === "IFRAME_BLOCKED"
-                    ? "Browser Anda memblokir Google Sign-In pop-up karena aplikasi berjalan di dalam jendela pratinjau (iframe). Buka di tab baru agar masuk dengan email Google berjalan lancar."
+                    ? "Browser Anda memblokir Google Sign-In pop-up karena aplikasi berjalan di dalam jendela pratinjau (iframe). Buka di tab baru agar Anda bisa langsung memilih email Google dengan lancar."
+                    : authError === "NETWORK_AUTH_ERROR"
+                    ? "Koneksi ke layanan login Google gagal (auth/network-request-failed). Periksa koneksi internet Anda atau matikan sementara pemblokir iklan/firewall."
                     : authError === "INTERNAL_AUTH_ERROR"
                     ? "Layanan autentikasi Google gagal dimuat di browser ini (auth/internal-error). Matikan sementara pemblokir skrip/iklan atau buka aplikasi di tab baru lalu coba masuk kembali."
                     : authError}
@@ -11453,16 +11488,26 @@ export default function App() {
                     Solusi Utama (Direkomendasikan):
                   </p>
                   <p className="text-[11px] text-slate-600 pl-3 leading-snug">
-                    Buka aplikasi SISPERMBG di tab browser terpisah lalu masuk menggunakan akun email Google masing-masing.
+                    Buka aplikasi SISPERMBG di tab browser terpisah agar pemilihan akun email Google terbuka otomatis.
                   </p>
                   <a
-                    href={typeof window !== "undefined" ? window.location.href : "#"}
+                    href={buildNewTabGoogleAuthUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="w-full py-2.5 px-3 bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold rounded-xl transition shadow-sm flex items-center justify-center gap-2"
                   >
-                    <span>Buka Aplikasi di Tab Baru</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Buka di Tab Baru &amp; Pilih Email Google</span>
                   </a>
+                  {!isEmbeddedInIframe() && (
+                    <button
+                      type="button"
+                      onClick={() => void signInWithGoogleRedirect()}
+                      className="w-full py-2 px-3 bg-white hover:bg-slate-50 text-[#112461] border border-blue-200 text-xs font-bold rounded-xl transition cursor-pointer"
+                    >
+                      Masuk via Redirect
+                    </button>
+                  )}
                 </div>
               </div>
             )}

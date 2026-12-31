@@ -125,7 +125,7 @@ import ArsipExportPreviewModal from "./ArsipExportPreviewModal";
 import PdfPreviewModal, { PdfExportResult } from "./PdfPreviewModal";
 import WordPreviewModal, { WordDocxResult } from "./WordPreviewModal";
 import type { WordOrientation, WordPaperSize } from "./WordDownloadControl";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 import CompletenessChecklistCard, { CompletenessCheckItem } from "./CompletenessChecklistCard";
 
 interface ArsipTabProps {
@@ -1662,12 +1662,6 @@ export default function ArsipTab({
           </button>
         </div>
       </div>
-
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        variant="banner"
-        className="no-print"
-      />
 
       <CompletenessChecklistCard
         items={completenessItems}

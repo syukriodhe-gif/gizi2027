@@ -23,7 +23,7 @@ import {
   isDateLockedInList,
 } from "../utils/menuSchedule";
 import UniformWorkingDayPanel from "./UniformWorkingDayPanel";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 import { computeSasaranBreakdown } from "../utils/calc";
 import {
   validatePortionString,
@@ -4465,17 +4465,6 @@ export default function PenerimaManfaatTab({
           </div>
         </div>
       </fieldset>
-
-      {/* Visual Save & Lock Status Indicator */}
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        lockInfo={{
-          isLocked,
-          label: isLocked ? "Hari Terkunci" : "Mode Edit Terbuka",
-        }}
-        variant="banner"
-        className="no-print"
-      />
 
       {/* Bottom Save Action Bar */}
       <div className="bg-white rounded-2xl border border-slate-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs no-print">

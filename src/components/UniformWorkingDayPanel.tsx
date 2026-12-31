@@ -5,7 +5,7 @@
 
 import React, { useState } from "react";
 import { Calendar, CheckCircle2, Lock, Save, Settings2, Unlock, X } from "lucide-react";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 import {
   findCurrentPlanningDay,
   formatIndonesianDate,
@@ -159,19 +159,6 @@ export default function UniformWorkingDayPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {saveSync && (
-            <SaveLockStatusBar
-              saveSync={saveSync}
-              lockInfo={{
-                isLocked: isActiveDayLocked,
-                lockedCount,
-                totalCount: effectiveTotalDays,
-                label: isActiveDayLocked ? `H-${activeDay} Terkunci` : "Mode Edit Terbuka",
-              }}
-              variant="compact"
-            />
-          )}
-
           {rightExtra}
 
           {multiSelect ? (

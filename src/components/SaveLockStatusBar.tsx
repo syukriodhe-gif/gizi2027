@@ -232,7 +232,7 @@ export function SaveLockStatusBar({
         type="button"
         disabled={isBusy}
         onClick={() => void saveSync.onSaveNow?.()}
-        title="Simpan semua perubahan ke database (Neon & Supabase) serta penyimpanan aplikasi"
+        title="Simpan semua perubahan ke database (Neon Console) serta penyimpanan aplikasi"
         className={`${
           fullHeight ? "px-3 py-1.5" : "px-2.5 py-1"
         } rounded-lg text-[11px] font-bold inline-flex items-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 ${

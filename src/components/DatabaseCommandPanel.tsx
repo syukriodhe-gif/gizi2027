@@ -46,19 +46,7 @@ import {
   type GithubAccessibleRepoSummary,
   normalizeGithubRepoInput,
 } from "./BackupDatabaseSetupModal";
-import {
-  clearSupabaseOAuthCallbackError,
-  getActiveSupabaseSession,
-  sendSupabaseEmailOtp,
-  signInSupabaseWithGoogle,
-  signOutSupabaseSession,
-  type SupabaseSyncState,
-  verifySupabaseEmailOtp,
-} from "../lib/supabaseSync";
-import {
-  SUPABASE_CALLBACK_URL,
-  SUPABASE_DASHBOARD_PROVIDERS_URL,
-} from "../lib/supabase";
+import type { SupabaseSyncState } from "../lib/supabaseSync";
 import { GithubAutoSetupCard } from "./GithubAutoSetupCard";
 import { NeonSetupCard } from "./NeonSetupCard";
 
@@ -129,83 +117,9 @@ const formatClockTime = (msOrIso?: number | string | null): string => {
   }
 };
 
-const getSupabaseBadgeMeta = (sb: SupabaseSyncState) => {
-  if (sb.phase === "syncing") {
-    return {
-      label: "Menyinkronkan...",
-      shortLabel: "Menyinkronkan...",
-      badgeClass: "bg-sky-100 text-sky-800",
-      textClass: "text-sky-700",
-      isError: false,
-    };
-  }
-  if (sb.phase === "offline") {
-    return {
-      label: sb.pendingPartitionCount > 0 ? `Offline · Antre (${sb.pendingPartitionCount})` : "Offline · Antre",
-      shortLabel: "Antre Offline",
-      badgeClass: "bg-slate-200 text-slate-800",
-      textClass: "text-slate-700",
-      isError: false,
-    };
-  }
-  if (sb.phase === "synced") {
-    return {
-      label: "Tersinkronisasi",
-      shortLabel: `Aktif (${sb.syncedPartitionCount} partisi)`,
-      badgeClass: "bg-emerald-100 text-emerald-800",
-      textClass: "text-emerald-700",
-      isError: false,
-    };
-  }
-  if (sb.serverFailoverConfigured && sb.serverFailoverLastOk === false) {
-    return {
-      label: "Perlu Cek Koneksi",
-      shortLabel: "Perlu Cek",
-      badgeClass: "bg-rose-100 text-rose-800",
-      textClass: "text-rose-700",
-      isError: true,
-    };
-  }
-  if (sb.serverFailoverConfigured) {
-    return {
-      label: "Server Auto-Sync Aktif",
-      shortLabel: "Auto-Sync Aktif",
-      badgeClass: "bg-teal-100 text-teal-800",
-      textClass: "text-teal-700",
-      isError: false,
-    };
-  }
-  if (sb.phase === "needs_auth") {
-    return {
-      label: "Perlu Sesi Supabase",
-      shortLabel: "Perlu Sesi",
-      badgeClass: "bg-amber-100 text-amber-800",
-      textClass: "text-amber-700",
-      isError: false,
-    };
-  }
-  if (sb.phase === "error") {
-    return {
-      label: "Tertunda",
-      shortLabel: "Tertunda",
-      badgeClass: "bg-rose-100 text-rose-800",
-      textClass: "text-rose-700",
-      isError: true,
-    };
-  }
-  return {
-    label: "Siaga",
-    shortLabel: "Siaga",
-    badgeClass: "bg-slate-100 text-slate-700",
-    textClass: "text-slate-700",
-    isError: false,
-  };
-};
-
 const formatProviderLabel = (provider?: string): string => {
-  if (provider === "neon") return "Neon Console";
-  if (provider === "supabase") return "Supabase";
-  return "Neon Console & Supabase";
+  if (provider === "server_vault") return "Penyimpanan Aplikasi";
+  return "Neon Console";
 };
 
 const formatCooldownRemaining = (untilMs?: number | null, nowMs = Date.now()): string => {
@@ -290,19 +204,6 @@ export default function DatabaseCommandPanel({
   const [showGithubGuide, setShowGithubGuide] = useState(false);
   const [copiedCodeKind, setCopiedCodeKind] = useState<"gh" | null>(null);
 
-  const [sbEmail, setSbEmail] = useState("");
-  const [sbOtpToken, setSbOtpToken] = useState("");
-  const [sbOtpSent, setSbOtpSent] = useState(false);
-  const [sbAuthBusy, setSbAuthBusy] = useState(false);
-  const [sbSyncBusy, setSbSyncBusy] = useState(false);
-  const [sbFeedback, setSbFeedback] = useState<{
-    type: "success" | "error" | "info";
-    text: string;
-    actionUrl?: string;
-    actionLabel?: string;
-  } | null>(null);
-  const [copiedCallbackUri, setCopiedCallbackUri] = useState(false);
-
   useEffect(() => {
     const unsub = subscribeFirestoreHealth((state) => {
       setFirestoreHealth(state);
@@ -379,7 +280,7 @@ export default function DatabaseCommandPanel({
     }
   }, [isAdminUser, isDemoUser]);
 
-  // Setup Database strictly uses Neon Console & Supabase; skip legacy Server Vault / GitHub fetches on mount.
+  // Setup Database strictly uses Neon Console; skip legacy Server Vault / GitHub fetches on mount.
 
   const activeDateRow = useMemo(() => {
     return (
@@ -669,144 +570,6 @@ export default function DatabaseCommandPanel({
     }
   };
 
-  useEffect(() => {
-    if (supabaseSyncState.userId && sbOtpSent) {
-      setSbOtpSent(false);
-      setSbOtpToken("");
-      setSbFeedback({
-        type: "success",
-        text: "Sesi Supabase berhasil terhubung. Sinkronisasi otomatis sedang berjalan.",
-      });
-    }
-  }, [supabaseSyncState.userId, sbOtpSent]);
-
-  const handleSendSupabaseOtp = async () => {
-    setSbAuthBusy(true);
-    setSbFeedback(null);
-    try {
-      const res = await sendSupabaseEmailOtp(sbEmail);
-      if (res.ok) {
-        setSbOtpSent(true);
-        setSbFeedback({
-          type: "success",
-          text:
-            res.message ||
-            "Email login telah dikirim. Cukup klik tautan di email atau masukkan kode OTP jika tersedia.",
-        });
-      } else {
-        setSbFeedback({
-          type: "error",
-          text: res.error || "Gagal mengirim email login Supabase.",
-        });
-      }
-    } finally {
-      setSbAuthBusy(false);
-    }
-  };
-
-  const handleVerifySupabaseOtp = async () => {
-    setSbAuthBusy(true);
-    setSbFeedback(null);
-    try {
-      const res = await verifySupabaseEmailOtp(sbEmail, sbOtpToken);
-      if (res.ok) {
-        setSbOtpToken("");
-        setSbOtpSent(false);
-        setSbFeedback({
-          type: "success",
-          text: "Sesi Supabase berhasil terhubung. Sinkronisasi otomatis sedang berjalan.",
-        });
-      } else {
-        setSbFeedback({
-          type: "error",
-          text: res.error || "Kode atau tautan verifikasi tidak valid.",
-        });
-      }
-    } finally {
-      setSbAuthBusy(false);
-    }
-  };
-
-  const handleCheckSupabaseSession = async () => {
-    setSbAuthBusy(true);
-    setSbFeedback(null);
-    try {
-      const session = await getActiveSupabaseSession();
-      if (session?.user?.id) {
-        setSbOtpToken("");
-        setSbOtpSent(false);
-        setSbFeedback({
-          type: "success",
-          text: "Sesi Supabase sudah aktif dan terhubung. Sinkronisasi otomatis berjalan.",
-        });
-      } else {
-        setSbFeedback({
-          type: "info",
-          text: "Sesi belum terdeteksi. Klik tautan login terbaru di email Anda terlebih dahulu, lalu tekan Cek Sesi lagi.",
-        });
-      }
-    } finally {
-      setSbAuthBusy(false);
-    }
-  };
-
-  const handleGoogleSupabaseSignIn = async () => {
-    setSbAuthBusy(true);
-    setSbFeedback(null);
-    try {
-      const res = await signInSupabaseWithGoogle();
-      if (!res.ok) {
-        setSbFeedback({
-          type: "error",
-          text:
-            res.error ||
-            "Google Login belum aktif di Supabase. Aktifkan di Authentication → Providers atau gunakan masuk lewat email.",
-          ...(res.providerDisabled
-            ? {
-                actionUrl: SUPABASE_DASHBOARD_PROVIDERS_URL,
-                actionLabel: "Buka Pengaturan Provider Supabase",
-              }
-            : {}),
-        });
-      }
-    } finally {
-      setSbAuthBusy(false);
-    }
-  };
-
-  const handleManualSupabaseSync = async () => {
-    if (!onSyncAllToSupabase) return;
-    setSbSyncBusy(true);
-    setSbFeedback(null);
-    try {
-      await onSyncAllToSupabase();
-    } catch (err) {
-      setSbFeedback({
-        type: "error",
-        text:
-          err instanceof Error && err.message
-            ? err.message
-            : "Sinkronisasi Supabase gagal dijalankan. Periksa koneksi lalu coba ulang.",
-      });
-    } finally {
-      setSbSyncBusy(false);
-    }
-  };
-
-  const handleDisconnectSupabase = async () => {
-    setSbAuthBusy(true);
-    setSbFeedback(null);
-    try {
-      await signOutSupabaseSession();
-      setSbFeedback({
-        type: "info",
-        text: "Sesi Supabase diputuskan. Data tetap aman di perangkat dan Neon Console.",
-      });
-    } finally {
-      setSbAuthBusy(false);
-    }
-  };
-
   const isQuotaExceeded = firestoreHealth?.status === "quota_exceeded";
   const largestRatioPct = storageFootprint.largestKey
     ? Math.min(100, Math.round(storageFootprint.largestKey.ratioOfDocLimit * 100))
@@ -920,16 +683,8 @@ export default function DatabaseCommandPanel({
                 </span>
                 <span>
                   Penyimpanan:{" "}
-                  <strong className="text-slate-700">Neon &amp; Supabase</strong>
+                  <strong className="text-slate-700">Neon Console</strong>
                 </span>
-                {supabaseSyncState && !isDemoUser && (() => {
-                  const meta = getSupabaseBadgeMeta(supabaseSyncState);
-                  return (
-                    <span>
-                      Supabase: <strong className={meta.textClass}>{meta.shortLabel}</strong>
-                    </span>
-                  );
-                })()}
               </div>
             </div>
           </div>
@@ -1166,10 +921,10 @@ export default function DatabaseCommandPanel({
           </div>
           <div>
             <h2 className="text-base sm:text-lg font-black text-slate-900 tracking-tight">
-              Pusat Penyimpanan · Neon Console &amp; Supabase
+              Pusat Penyimpanan · Neon Console (PostgreSQL)
             </h2>
             <p className="text-xs text-slate-600 mt-0.5 max-w-2xl">
-              Seluruh data operasional disimpan otomatis pada 2 penyimpanan utama: <strong>Neon Console (PostgreSQL)</strong> dan <strong>Supabase (PostgreSQL &amp; Realtime)</strong>.
+              Seluruh data operasional disimpan konsisten ke <strong>Neon Console (PostgreSQL)</strong> saat Anda menekan tombol <strong>Sinkronisasi</strong>.
             </p>
           </div>
         </div>
@@ -1240,79 +995,40 @@ export default function DatabaseCommandPanel({
         </div>
       )}
 
-      {/* 2 Primary Cloud Storage Backends: Neon Console & Supabase */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-        <div
-          className={`rounded-2xl border p-4 space-y-1.5 ${
-            backupDbStatus.neonServerConfigured
-              ? backupDbStatus.lastNeonMirrorOk === false
-                ? "bg-amber-50/70 border-amber-300"
-                : "bg-emerald-50/60 border-emerald-200"
-              : "bg-white border-slate-200"
-          }`}
-        >
-          <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
-            Penyimpanan 1 · Neon Console (PostgreSQL)
-          </div>
-          <div className="text-sm font-black text-slate-900 flex items-center gap-1.5">
-            {backupDbStatus.neonServerConfigured ? (
-              backupDbStatus.lastNeonMirrorOk === false ? (
-                <>
-                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                  <span className="text-amber-900">Perlu Cek Koneksi</span>
-                </>
-              ) : (
-                <>
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Sinkron Otomatis Aktif</span>
-                </>
-              )
-            ) : (
-              <span>Menunggu DATABASE_URL</span>
-            )}
-          </div>
-          <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
-            Proyek: <strong className="font-mono text-slate-800">morning-sea-40284138</strong> · Sinkron terakhir:{" "}
-            <strong>{formatClockTime(backupDbStatus.lastNeonMirrorAtIso)}</strong>
-          </p>
+      {/* Primary Cloud Storage Backend: Neon Console */}
+      <div
+        className={`rounded-2xl border p-4 space-y-1.5 ${
+          backupDbStatus.neonServerConfigured
+            ? backupDbStatus.lastNeonMirrorOk === false
+              ? "bg-amber-50/70 border-amber-300"
+              : "bg-emerald-50/60 border-emerald-200"
+            : "bg-white border-slate-200"
+        }`}
+      >
+        <div className="text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+          Penyimpanan Utama · Neon Console (PostgreSQL)
         </div>
-
-        <div
-          className={`rounded-2xl border p-4 space-y-1.5 ${
-            supabaseSyncState?.userId ||
-            (supabaseSyncState?.serverFailoverConfigured &&
-              supabaseSyncState.serverFailoverLastOk !== false)
-              ? "bg-emerald-50/60 border-emerald-200"
-              : "bg-white border-slate-200"
-          }`}
-        >
-          <div className="text-[10px] font-extrabold uppercase tracking-wider text-teal-700">
-            Penyimpanan 2 · Supabase (PostgreSQL &amp; Realtime)
-          </div>
-          <div className="text-sm font-black text-slate-900 flex items-center gap-1.5">
-            {supabaseSyncState?.userId ||
-            (supabaseSyncState?.serverFailoverConfigured &&
-              supabaseSyncState.serverFailoverLastOk !== false) ? (
+        <div className="text-sm font-black text-slate-900 flex items-center gap-1.5">
+          {backupDbStatus.neonServerConfigured ? (
+            backupDbStatus.lastNeonMirrorOk === false ? (
               <>
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>
-                  {supabaseSyncState.userId ? "Sesi & Sinkron Aktif" : "Server Auto-Sync Aktif"}
-                </span>
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span className="text-amber-900">Perlu Cek Koneksi</span>
               </>
             ) : (
-              <span>Perlu Sesi / Service Key</span>
-            )}
-          </div>
-          <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
-            Proyek: <strong className="font-mono text-slate-800">{supabaseSyncState?.projectRef || "zxrstgpiwkqsajkxdgun"}</strong> · Terakhir:{" "}
-            <strong>
-              {formatClockTime(
-                supabaseSyncState?.lastSyncedAtIso ||
-                  supabaseSyncState?.serverFailoverLastAtIso
-              )}
-            </strong>
-          </p>
+              <>
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Terhubung &amp; Siap Sinkron</span>
+              </>
+            )
+          ) : (
+            <span>Menunggu DATABASE_URL</span>
+          )}
         </div>
+        <p className="text-[11px] text-slate-600 leading-relaxed tabular-nums">
+          Proyek: <strong className="font-mono text-slate-800">morning-sea-40284138</strong> · Sinkron terakhir:{" "}
+          <strong>{formatClockTime(backupDbStatus.lastNeonMirrorAtIso)}</strong>
+        </p>
       </div>
 
       {/* Neon PostgreSQL Integration Card (morning-sea-40284138) */}
@@ -1323,328 +1039,7 @@ export default function DatabaseCommandPanel({
         />
       )}
 
-      {/* Supabase Auto-Sync (MBG PROJEK) Mirror Card */}
-      {!isDemoUser && supabaseSyncState && (
-        <div className="bg-white rounded-2xl border border-emerald-200 shadow-2xs p-4 sm:p-5 space-y-4">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
-                <Database className="w-5 h-5" />
-              </div>
-              <div className="space-y-0.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 className="text-sm font-black text-slate-900">
-                    Supabase Auto-Sync · MBG PROJEK
-                  </h3>
-                  {(() => {
-                    const meta = getSupabaseBadgeMeta(supabaseSyncState);
-                    return (
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wide ${meta.badgeClass}`}
-                      >
-                        {meta.label}
-                      </span>
-                    );
-                  })()}
-                </div>
-                <p className="text-xs text-slate-600 leading-relaxed tabular-nums">
-                  Project: <strong className="font-mono text-slate-800">{supabaseSyncState.projectRef}</strong>{" "}
-                  · Partisi tersinkron: <strong className="text-slate-900">{supabaseSyncState.syncedPartitionCount}</strong>
-                  {supabaseSyncState.pendingPartitionCount > 0
-                    ? ` · Antrean: ${supabaseSyncState.pendingPartitionCount}`
-                    : ""}
-                  {supabaseSyncState.lastSyncedAtIso
-                    ? ` · Terakhir: ${formatClockTime(supabaseSyncState.lastSyncedAtIso)}`
-                    : ""}
-                  {" · "}Server Auto-Sync:{" "}
-                  <strong
-                    className={
-                      supabaseSyncState.serverFailoverConfigured
-                        ? supabaseSyncState.serverFailoverLastOk === false
-                          ? "text-rose-700"
-                          : "text-teal-700"
-                        : "text-amber-700"
-                    }
-                  >
-                    {supabaseSyncState.serverFailoverConfigured
-                      ? supabaseSyncState.serverFailoverLastOk === true
-                        ? `Aktif (${formatClockTime(supabaseSyncState.serverFailoverLastAtIso)})`
-                        : supabaseSyncState.serverFailoverLastOk === false
-                        ? "Perlu Cek"
-                        : "Siaga Otomatis"
-                      : "Belum Aktif"}
-                  </strong>
-                  {" · "}Realtime:{" "}
-                  <strong className={supabaseSyncState.realtimeConnected ? "text-emerald-700" : "text-slate-500"}>
-                    {supabaseSyncState.realtimeConnected ? "Aktif" : "Nonaktif"}
-                  </strong>
-                </p>
-              </div>
-            </div>
 
-            {supabaseSyncState.userId && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <span className="text-xs font-semibold text-slate-700 bg-slate-100 px-2.5 py-1.5 rounded-lg">
-                  {supabaseSyncState.email || "Akun Supabase Aktif"}
-                </span>
-                {onSyncAllToSupabase && (
-                  <button
-                    type="button"
-                    disabled={sbSyncBusy || supabaseSyncState.phase === "syncing"}
-                    onClick={() => void handleManualSupabaseSync()}
-                    className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 ${
-                        sbSyncBusy || supabaseSyncState.phase === "syncing" ? "animate-spin" : ""
-                      }`}
-                    />
-                    <span>Sinkronkan Semua ke Supabase</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={sbAuthBusy}
-                  onClick={() => void handleDisconnectSupabase()}
-                  className="px-3 py-1.5 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
-                >
-                  Putuskan Sesi
-                </button>
-              </div>
-            )}
-          </div>
-
-          {!supabaseSyncState.userId && (
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 space-y-3">
-              <div className="text-xs text-amber-950 leading-relaxed space-y-1.5">
-                <div>
-                  <strong>Dua Jalur Koneksi Otomatis Supabase:</strong>
-                </div>
-                <div>
-                  1. <strong>Sinkron Server Otomatis (Direkomendasikan — tanpa login ulang):</strong>{" "}
-                  {supabaseSyncState.serverFailoverConfigured ? (
-                    <span className="text-teal-800 font-bold">
-                      Aktif! Setiap penyimpanan otomatis dikirim ke Supabase lewat server terverifikasi.
-                    </span>
-                  ) : (
-                    <span>
-                      Tambahkan kunci rahasia <code className="px-1 py-0.5 rounded bg-amber-100 text-amber-950">SUPABASE_SERVICE_ROLE_KEY</code> pada <strong>Settings → Secrets</strong> server AI Studio (atau Environment Variables Vercel) agar setiap data otomatis tersimpan ke Supabase tanpa perlu OTP.
-                    </span>
-                  )}
-                </div>
-                <div>
-                  2. <strong>Sesi Browser Otomatis (Google Login / Email OTP):</strong> Aplikasi otomatis menukar token Google Login ke sesi Supabase begitu provider Google diaktifkan di dashboard Supabase (<em>Authentication → Providers → Google</em>), atau hubungkan manual satu kali di bawah ini.
-                </div>
-              </div>
-              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                <input
-                  type="email"
-                  value={sbEmail}
-                  onChange={(e) => {
-                    setSbEmail(e.target.value);
-                    if (sbFeedback?.type === "error") setSbFeedback(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !sbOtpSent && sbEmail.trim() && !sbAuthBusy) {
-                      e.preventDefault();
-                      void handleSendSupabaseOtp();
-                    }
-                  }}
-                  placeholder="Email akun Supabase (mis. nama@email.com)"
-                  className="flex-1 px-3 py-2 rounded-xl border border-amber-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                />
-                {!sbOtpSent ? (
-                  <button
-                    type="button"
-                    disabled={sbAuthBusy || !sbEmail.trim()}
-                    onClick={() => void handleSendSupabaseOtp()}
-                    className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                  >
-                    {sbAuthBusy ? "Mengirim..." : "Kirim Tautan / Kode"}
-                  </button>
-                ) : (
-                  <>
-                    <input
-                      type="text"
-                      inputMode="text"
-                      value={sbOtpToken}
-                      onChange={(e) => {
-                        setSbOtpToken(e.target.value);
-                        if (sbFeedback?.type === "error") setSbFeedback(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && sbOtpToken.trim() && !sbAuthBusy) {
-                          e.preventDefault();
-                          void handleVerifySupabaseOtp();
-                        }
-                      }}
-                      placeholder="Kode / tempel tautan"
-                      title="Opsional jika Anda langsung mengklik tautan login di email"
-                      className="w-full sm:w-44 px-3 py-2 rounded-xl border border-amber-300 bg-white text-xs font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
-                    <button
-                      type="button"
-                      disabled={sbAuthBusy || !sbOtpToken.trim()}
-                      onClick={() => void handleVerifySupabaseOtp()}
-                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {sbAuthBusy ? "Verifikasi..." : "Verifikasi"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sbAuthBusy}
-                      onClick={() => void handleCheckSupabaseSession()}
-                      className="px-2.5 py-2 rounded-xl bg-sky-50 hover:bg-sky-100 border border-sky-300 text-sky-800 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                    >
-                      Cek Sesi
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sbAuthBusy}
-                      onClick={() => void handleSendSupabaseOtp()}
-                      className="px-2.5 py-2 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 text-xs font-semibold cursor-pointer whitespace-nowrap"
-                    >
-                      Kirim Ulang
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  disabled={sbAuthBusy}
-                  onClick={() => void handleGoogleSupabaseSignIn()}
-                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-xs font-bold cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                >
-                  Masuk Google (Supabase)
-                </button>
-              </div>
-              <p className="text-[11px] text-amber-900/80 leading-relaxed">
-                <strong>Catatan:</strong> Tidak wajib mengisi kode jika email yang masuk berisi <strong>tautan login (Magic Link)</strong> — cukup klik tautan tersebut (lalu tekan <strong>Cek Sesi</strong> bila dibuka di tab lain). Untuk selalu menerima kode angka 6 digit, buka dashboard Supabase → <em>Authentication → Email Templates → Magic Link</em> dan tambahkan <code className="px-1 py-0.5 rounded bg-amber-100 text-amber-950">{"{{ .Token }}"}</code>.
-              </p>
-            </div>
-          )}
-
-          {(() => {
-            const failoverErrorMsg =
-              supabaseSyncState.serverFailoverConfigured &&
-              supabaseSyncState.serverFailoverLastOk === false
-                ? supabaseSyncState.serverFailoverLastError ||
-                  "Failover server ke Supabase mengalami kendala sementara."
-                : null;
-            const showSyncLastError =
-              Boolean(supabaseSyncState.lastError) &&
-              supabaseSyncState.phase !== "synced" &&
-              (Boolean(supabaseSyncState.userId) ||
-                supabaseSyncState.phase === "offline" ||
-                !supabaseSyncState.serverFailoverConfigured ||
-                supabaseSyncState.serverFailoverLastOk === false);
-            const activeText =
-              sbFeedback?.text ||
-              failoverErrorMsg ||
-              (showSyncLastError ? supabaseSyncState.lastError : null);
-            if (!activeText) return null;
-
-            const isErrorTone =
-              sbFeedback?.type === "error" ||
-              (!sbFeedback &&
-                (Boolean(failoverErrorMsg) ||
-                  supabaseSyncState.phase === "error" ||
-                  supabaseSyncState.phase === "needs_auth"));
-            const isSuccessTone = sbFeedback?.type === "success";
-            const isOfflineTone =
-              !sbFeedback && !failoverErrorMsg && supabaseSyncState.phase === "offline";
-
-            return (
-              <div
-                className={`rounded-xl px-3.5 py-2.5 text-xs font-medium border flex flex-wrap items-start justify-between gap-2 ${
-                  isSuccessTone
-                    ? "bg-emerald-50 border-emerald-200 text-emerald-900"
-                    : isErrorTone
-                    ? "bg-rose-50 border-rose-200 text-rose-900"
-                    : isOfflineTone
-                    ? "bg-slate-100 border-slate-300 text-slate-800"
-                    : "bg-slate-50 border-slate-200 text-slate-700"
-                }`}
-              >
-                <div className="flex items-start gap-2 min-w-0 flex-1">
-                  {isSuccessTone ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                  ) : isErrorTone ? (
-                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                  ) : null}
-                  <span className="leading-relaxed break-words">{activeText}</span>
-                </div>
-                <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-                  {(sbFeedback?.actionUrl ||
-                    (!sbFeedback && supabaseSyncState.lastOAuthCallbackError)) && (
-                    <a
-                      href={sbFeedback?.actionUrl || SUPABASE_DASHBOARD_PROVIDERS_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap"
-                    >
-                      <span>
-                        {sbFeedback?.actionLabel || "Buka Pengaturan Google Supabase"}
-                      </span>
-                      <ArrowUpRight className="w-3 h-3" />
-                    </a>
-                  )}
-                  {!sbFeedback && supabaseSyncState.lastOAuthCallbackError && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard
-                          ?.writeText(SUPABASE_CALLBACK_URL)
-                          .then(() => {
-                            setCopiedCallbackUri(true);
-                            window.setTimeout(() => setCopiedCallbackUri(false), 2000);
-                          })
-                          .catch(() => undefined);
-                      }}
-                      title={SUPABASE_CALLBACK_URL}
-                      className="px-2.5 py-1 rounded-lg bg-white hover:bg-rose-50 border border-rose-300 text-rose-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                    >
-                      {copiedCallbackUri ? (
-                        <Check className="w-3 h-3 text-emerald-600" />
-                      ) : (
-                        <Copy className="w-3 h-3" />
-                      )}
-                      <span>
-                        {copiedCallbackUri ? "Callback Tersalin" : "Salin Callback URI"}
-                      </span>
-                    </button>
-                  )}
-                  {!isSuccessTone &&
-                    onSyncAllToSupabase &&
-                    supabaseSyncState.userId &&
-                    supabaseSyncState.phase !== "syncing" && (
-                      <button
-                        type="button"
-                        disabled={sbSyncBusy}
-                        onClick={() => void handleManualSupabaseSync()}
-                        className="px-2.5 py-1 rounded-lg bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
-                      >
-                        <RefreshCw className={`w-3 h-3 ${sbSyncBusy ? "animate-spin" : ""}`} />
-                        <span>Coba Ulang</span>
-                      </button>
-                    )}
-                  {(sbFeedback || supabaseSyncState.lastOAuthCallbackError) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSbFeedback(null);
-                        clearSupabaseOAuthCallbackError();
-                      }}
-                      className="px-2 py-1 rounded-lg hover:bg-black/5 text-[11px] font-semibold cursor-pointer"
-                    >
-                      Tutup
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
-        </div>
-      )}
 
       {/* Main Split: Per-Date Update Matrix (Left 7 cols) + Quota Capacity Analyzer (Right 5 cols) */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">

@@ -74,7 +74,7 @@ import {
   Square,
 } from "lucide-react";
 import { LogoCrop } from "./KopSuratConfigSection";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 
 type DashboardScopeMode =
   | "1_bulan"
@@ -1604,16 +1604,6 @@ export default function DashboardOutputs({
           </button>
         </div>
       </div>
-
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        lockInfo={{
-          lockedCount: lockedDateKeys.length,
-          totalCount: activePeriodeDates.length,
-        }}
-        variant="banner"
-        className="no-print"
-      />
 
       {syncAlert && (
         <div className="bg-emerald-50 border border-emerald-200 text-emerald-800 p-3.5 rounded-xl text-xs font-bold flex items-center justify-between gap-2 no-print">

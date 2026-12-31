@@ -175,13 +175,9 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           typeof res.projectedRows === "number" && res.projectedRows > 0
             ? ` · ${res.projectedRows} baris panel dipetakan`
             : "";
-        const targets: string[] = [];
-        if (res.neonOk) targets.push("Neon Console");
-        if (res.supabaseOk) targets.push("Supabase");
-        const targetText = targets.length > 0 ? targets.join(" & ") : "Neon Console";
         setFeedback({
           tone: "success",
-          text: `Sinkronisasi selaras ke ${targetText} berhasil (${res.syncedCount || 0} partisi${rowsNote}).`,
+          text: `Sinkronisasi ke Neon Console berhasil (${res.syncedCount || 0} partisi${rowsNote}).`,
         });
         await checkStatus();
       } else {
@@ -189,7 +185,7 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           tone: "error",
           text:
             res.error ||
-            "Sinkronisasi gagal. Pastikan DATABASE_URL / SUPABASE_SERVICE_ROLE_KEY terpasang di Secrets server.",
+            "Sinkronisasi gagal. Pastikan DATABASE_URL Neon Console sudah diatur di Environment Variables server.",
         });
       }
     } catch {
@@ -229,10 +225,10 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
           setShowResetModal(false);
           return;
         }
-        const parts: string[] = [];
-        if ((json.clearedTables || 0) > 0) parts.push(`${json.clearedTables} tabel Neon`);
-        if (json.supabaseResetOk) parts.push("data Supabase");
-        serverMsg = parts.length > 0 ? `${parts.join(" & ")} dikosongkan. ` : "";
+        serverMsg =
+          (json.clearedTables || 0) > 0
+            ? `${json.clearedTables} tabel Neon dikosongkan. `
+            : "";
       }
 
       try {
@@ -432,7 +428,7 @@ export const NeonSetupCard: React.FC<NeonSetupCardProps> = ({
             ) : (
               <CloudUpload className="h-3.5 w-3.5" />
             )}
-            <span>Sinkronkan Semua Panel (Neon & Supabase)</span>
+            <span>Sinkronkan Semua Panel ke Neon Console</span>
           </button>
         )}
 

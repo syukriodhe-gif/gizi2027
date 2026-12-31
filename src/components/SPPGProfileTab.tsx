@@ -44,7 +44,7 @@ import AutoSignatureBlock, {
   SignatureImagePreview,
 } from "./AutoSignatureBlock";
 import { KopSuratRenderHeader } from "./KopSuratConfigSection";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 import { compressLogoImage } from "../utils/mediaCompress";
 import SignaturePadModal from "./SignaturePadModal";
 import ImageCropModal from "./ImageCropModal";
@@ -314,11 +314,11 @@ export default function SPPGProfileTab({
 
   const mediaSyncStatus = saveSync?.commitState?.status || "idle";
   const isMediaSynced =
-    mediaSyncStatus === "saved" || saveSync?.supabaseSync?.phase === "synced";
+    mediaSyncStatus === "saved" || saveSync?.neonSync?.lastOk === true;
   const isMediaSyncing =
     mediaSyncStatus === "saving" ||
     Boolean(saveSync?.isSyncing) ||
-    saveSync?.supabaseSync?.phase === "syncing";
+    Boolean(saveSync?.neonSync?.isSyncing);
   const isMediaLocalOnly =
     mediaSyncStatus === "error" ||
     mediaSyncStatus === "local_fast_saved" ||
@@ -869,16 +869,6 @@ export default function SPPGProfileTab({
           )}
         </div>
       </div>
-
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        lockInfo={{
-          isLocked,
-          label: isLocked ? "Profil & KOP Terkunci" : "Mode Edit Terbuka",
-        }}
-        variant="banner"
-        className="no-print"
-      />
 
       {/* 1. INFORMASI LEMBAGA SPPG (OTOMATIS SINKRON KE SEMUA LEMBAR KERJA, IKSS, & FORM SOP) */}
       <div className="bg-white p-6 rounded-2xl border border-slate-200/80 shadow-xs no-print">

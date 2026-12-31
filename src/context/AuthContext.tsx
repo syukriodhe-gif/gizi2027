@@ -2085,12 +2085,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
           } catch {}
           setAuthError(null);
-          try {
-            const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
-            if (oauthCred?.idToken) {
-              void exchangeGoogleIdTokenForSupabaseSession(oauthCred.idToken).catch(() => {});
-            }
-          } catch {}
           const cached = readCachedUserProfile(cred.user.uid, cred.user.email);
           if (cached) {
             updateSession(cred.user, cached);
@@ -2941,13 +2935,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (attemptId !== googleSignInAttemptSeqRef.current) {
           return;
         }
-        // Non-blocking automatic Supabase session bridge using Google OAuth ID token (held in memory only)
-        try {
-          const oauthCred = GoogleAuthProvider.credentialFromResult(cred);
-          if (oauthCred?.idToken) {
-            void exchangeGoogleIdTokenForSupabaseSession(oauthCred.idToken).catch(() => {});
-          }
-        } catch {}
         if (cred?.user) {
           const cached = readCachedUserProfile(cred.user.uid, cred.user.email);
           if (cached) {
@@ -3131,7 +3118,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       clearDriveSession();
       clearSheetsSession();
-      void signOutSupabaseSession().catch(() => {});
       try {
         sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
       } catch {}

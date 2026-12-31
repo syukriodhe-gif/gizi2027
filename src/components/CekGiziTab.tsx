@@ -75,7 +75,7 @@ import WordDownloadControl, {
   WordPaperSize,
 } from "./WordDownloadControl";
 import { generateSandboxGiziDocxBlob } from "../lib/wordExport";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 import KopSuratConfigSection, { KopSuratRenderHeader } from "./KopSuratConfigSection";
 
 export interface LogoCrop {
@@ -2015,11 +2015,6 @@ export default function CekGiziTab({
 
   return (
     <div id="cek-gizi-container" className="space-y-5">
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        variant="banner"
-        className="no-print"
-      />
 
       {/* Inline Feedback Notice */}
       {notice && (

@@ -567,42 +567,14 @@ export async function loadIkssPhotosFromCloudDetailed(uid: string): Promise<{
   photoUpdatedAt: Record<string, number>;
   sourceFound: boolean;
 }> {
-  const [sbData, serverData] = await Promise.all([
-    fetchMediaFromSupabaseClient(),
-    fetchMediaFromServerBackup(uid),
-  ]);
-
-  if (!sbData && !serverData) {
+  const serverData = await fetchMediaFromServerBackup(uid);
+  if (!serverData) {
     return { photos: {}, tombstones: {}, photoUpdatedAt: {}, sourceFound: false };
   }
-
-  const basePhotos = sbData?.photos || {};
-  const baseMeta: IkssPhotoMeta = {
-    dirtyKeys: [],
-    tombstones: sbData?.tombstones || {},
-    photoUpdatedAt: sbData?.photoUpdatedAt || {},
-  };
-
-  if (!serverData) {
-    return {
-      photos: basePhotos,
-      tombstones: baseMeta.tombstones,
-      photoUpdatedAt: baseMeta.photoUpdatedAt,
-      sourceFound: true,
-    };
-  }
-
-  const merged = mergeIkssPhotosNonDestructive(
-    basePhotos,
-    baseMeta,
-    serverData.photos,
-    { tombstones: serverData.tombstones, photoUpdatedAt: serverData.photoUpdatedAt }
-  );
-
   return {
-    photos: merged.mergedPhotos,
-    tombstones: merged.mergedTombstones,
-    photoUpdatedAt: merged.mergedPhotoUpdatedAt,
+    photos: serverData.photos || {},
+    tombstones: serverData.tombstones || {},
+    photoUpdatedAt: serverData.photoUpdatedAt || {},
     sourceFound: true,
   };
 }
@@ -672,136 +644,20 @@ export async function saveIkssPhotosToCloud(
   );
   const cleanPhotoMap = Object.fromEntries(validEntries);
 
-  // Layer 1: Always attempt authenticated Server Media Backup (+ Supabase server relay)
-  const serverPromise = pushMediaToServerBackup(uid, cleanPhotoMap, meta);
-
-  // Layer 2: Also write directly to Supabase Client SDK when browser session is active
-  const supabasePromise = (async () => {
-    const session = await getActiveSupabaseSession();
-    const sbUid = session?.user?.id;
-    if (!sbUid) {
-      return { ok: false, batchCount: 0, savedCount: 0, needsAuth: true, error: "" };
-    }
-    try {
-      const batches: Record<string, string>[] = [];
-      let currentBatch: Record<string, string> = {};
-      let currentChars = 2;
-
-      for (const [k, v] of validEntries) {
-        const entryCost = k.length + v.length + 8;
-        if (currentChars + entryCost > MAX_BATCH_CHARS && Object.keys(currentBatch).length > 0) {
-          if (batches.length < MAX_BATCH_COUNT - 1) {
-            batches.push(currentBatch);
-            currentBatch = {};
-            currentChars = 2;
-          } else {
-            break;
-          }
-        }
-        currentBatch[k] = v;
-        currentChars += entryCost;
-      }
-
-      if (Object.keys(currentBatch).length > 0) {
-        batches.push(currentBatch);
-      }
-
-      let prevBatchCount = 0;
-      try {
-        const prevManifestRes = await readIkssStateDocLive(sbUid, "ikss_photo_manifest");
-        if (prevManifestRes.status === "found" && typeof prevManifestRes.rawData === "string") {
-          const parsed = JSON.parse(prevManifestRes.rawData) as PhotoManifest;
-          prevBatchCount = Math.min(MAX_BATCH_COUNT, Math.max(0, Number(parsed.batchCount) || 0));
-        }
-      } catch {
-        prevBatchCount = 0;
-      }
-
-      let savedCount = 0;
-      for (let i = 0; i < batches.length; i++) {
-        const batchKey = `ikss_photo_batch_${i}`;
-        const serialized = JSON.stringify(batches[i]);
-        if (serialized.length > 940_000) continue;
-        const writeRes = await writeIkssStateDocLive(sbUid, batchKey, serialized);
-        if (!writeRes.ok) {
-          return {
-            ok: false,
-            batchCount: i,
-            savedCount,
-            needsAuth: false,
-            error: writeRes.error || "Gagal menulis batch foto ke Supabase.",
-          };
-        }
-        savedCount += Object.keys(batches[i]).length;
-      }
-
-      const nowMs = Date.now();
-      const manifest: PhotoManifest = {
-        version: 2,
-        batchCount: batches.length,
-        totalPhotos: savedCount,
-        updatedAt: new Date(nowMs).toISOString(),
-        updatedAtMs: nowMs,
-      };
-      const [manifestWriteRes] = await Promise.all([
-        writeIkssStateDocLive(sbUid, "ikss_photo_manifest", JSON.stringify(manifest)),
-        writeIkssStateDocLive(
-          sbUid,
-          "ikss_photo_meta",
-          JSON.stringify({
-            tombstones: meta?.tombstones || {},
-            photoUpdatedAt: meta?.photoUpdatedAt || {},
-            updatedAtMs: nowMs,
-          })
-        ),
-      ]);
-
-      if (prevBatchCount > batches.length) {
-        const staleKeys = Array.from(
-          { length: prevBatchCount - batches.length },
-          (_, idx) => `ikss_photo_batch_${batches.length + idx}`
-        );
-        supabase
-          .from("user_states")
-          .delete()
-          .eq("user_id", sbUid)
-          .in("state_key", staleKeys)
-          .then(() => {}, () => {});
-      }
-
-      return {
-        ok: manifestWriteRes.ok,
-        batchCount: batches.length,
-        savedCount,
-        needsAuth: false,
-        error: manifestWriteRes.error || "",
-      };
-    } catch (err: any) {
-      return {
-        ok: false,
-        batchCount: 0,
-        savedCount: 0,
-        needsAuth: false,
-        error: err?.message || "Sinkronisasi Supabase tertunda.",
-      };
-    }
-  })();
-
-  const [serverRes, sbRes] = await Promise.all([serverPromise, supabasePromise]);
-  const anyOk = Boolean(serverRes.ok || sbRes.ok);
-  const errorMsg = anyOk
+  // Authenticated Server Media Backup (Supabase client storage disabled)
+  const serverRes = await pushMediaToServerBackup(uid, cleanPhotoMap, meta);
+  const errorMsg = serverRes.ok
     ? undefined
     : serverRes.error ||
-      sbRes.error ||
-      "Foto aman di perangkat ini; sinkronisasi cloud akan dicoba ulang otomatis.";
+      "Foto aman di perangkat ini; sinkronisasi server akan dicoba ulang saat Anda menekan Sinkronisasi.";
 
   return {
-    ok: anyOk,
-    batchCount: sbRes.batchCount,
-    savedCount: sbRes.ok ? sbRes.savedCount : validEntries.length,
+    ok: Boolean(serverRes.ok),
+    batchCount: 0,
+    savedCount: validEntries.length,
     serverOk: serverRes.ok,
-    supabaseOk: Boolean(sbRes.ok || serverRes.supabaseMirrored),
-    needsAuth: sbRes.needsAuth && !serverRes.ok,
+    supabaseOk: false,
+    needsAuth: false,
     error: errorMsg,
   };
 }

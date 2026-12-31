@@ -125,7 +125,7 @@ import WordDownloadControl, {
   WordPaperSize,
 } from "./WordDownloadControl";
 import { FormSopWordSheet, generateFormSopDocxBlob } from "../lib/wordExport";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 
 type SopSubTabType = SopSubTabId;
 

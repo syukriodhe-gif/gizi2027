@@ -5750,11 +5750,11 @@ export async function createApp(options?: {
         lastBackupFailoverAtIso = record.updatedAtIso;
       }
 
-      // Non-blocking legacy config hydration so Neon & Supabase writes start immediately
+      // Non-blocking legacy config hydration so Neon writes start immediately
       void hydrateBackupDbConfigFromFirestore(verified.idToken).catch(() => {});
 
-      // Automatic Primary Cloud Mirror: Neon PostgreSQL + Supabase (run in parallel, delta-only after initial catch-up)
-      const sbServerReady = isSupabaseServerConfigured();
+      // Single Primary Cloud Database: Neon PostgreSQL (Supabase storage disabled)
+      const sbServerReady = false;
       const neonServerReady = isNeonConfigured();
       const mirrorParts = Array.from(partitionSyncRes.partMap.values());
       const changedParts = partitionSyncRes.changedPartitions || [];
@@ -5763,18 +5763,13 @@ export async function createApp(options?: {
         .filter(Boolean);
       const forceFull = Boolean(body.forceFullMirror);
       const neonNeedsFullCatchup = forceFull || !serverUserNeonFullSynced.get(requestedUid);
-      const supabaseNeedsFullCatchup = forceFull || !serverUserSupabaseFullSynced.get(requestedUid);
 
       const neonPartsToSend = neonNeedsFullCatchup ? mirrorParts : changedParts;
-      const supabasePartsToSend = supabaseNeedsFullCatchup ? mirrorParts : changedParts;
-
       const neonShouldWrite =
         neonServerReady && (neonPartsToSend.length > 0 || mirrorDeletes.length > 0);
-      const supabaseShouldWrite =
-        sbServerReady && (supabasePartsToSend.length > 0 || mirrorDeletes.length > 0);
 
-      const neonMirrorTask = neonShouldWrite
-        ? syncPartitionsToNeon(
+      const neonMirrorRes = neonShouldWrite
+        ? await syncPartitionsToNeon(
             requestedUid,
             neonPartsToSend
               .slice(0, 200)
@@ -5794,42 +5789,18 @@ export async function createApp(options?: {
               deletedPartitionIds: mirrorDeletes,
             }
           )
-        : Promise.resolve({
+        : {
             ok: neonServerReady && !neonNeedsFullCatchup,
             syncedCount: 0,
             projectedRows: 0,
             error: undefined as string | undefined,
-          });
-
-      const supabaseMirrorTask = supabaseShouldWrite
-        ? pushPartitionsToSupabaseServer(
-            requestedUid,
-            supabasePartsToSend,
-            mirrorDeletes,
-            {
-              reason: failoverReasonLabel || "server_auto_sync",
-              timeoutMs: 12000,
-            }
-          )
-        : Promise.resolve({
-            ok: sbServerReady && !supabaseNeedsFullCatchup,
-            syncedCount: 0,
-            error: undefined as string | undefined,
-          });
-
-      const [neonMirrorRes, supabaseMirrorRes] = await Promise.all([
-        neonMirrorTask,
-        supabaseMirrorTask,
-      ]);
+          };
 
       if (neonShouldWrite) {
         serverUserNeonFullSynced.set(requestedUid, Boolean(neonMirrorRes.ok));
       }
-      if (supabaseShouldWrite) {
-        serverUserSupabaseFullSynced.set(requestedUid, Boolean(supabaseMirrorRes.ok));
-      }
 
-      // Storage backends are strictly Neon PostgreSQL and Supabase (GitHub failover disabled)
+      // Storage backend is strictly Neon PostgreSQL
       const githubReady = false;
       const shouldSyncGithub = false;
       const externalResult: { ok: boolean; provider: BackupDbProvider; error?: string } = {
@@ -5865,12 +5836,8 @@ export async function createApp(options?: {
         });
       }
 
-      const activeFailoverTarget: "neon" | "supabase" | "server_vault" =
-        neonServerReady && neonMirrorRes.ok
-          ? "neon"
-          : sbServerReady && supabaseMirrorRes.ok
-            ? "supabase"
-            : "server_vault";
+      const activeFailoverTarget: "neon" | "server_vault" =
+        neonServerReady && neonMirrorRes.ok ? "neon" : "server_vault";
 
       res.json({
         ok: true,
@@ -5890,9 +5857,9 @@ export async function createApp(options?: {
         neonProjectedRows: neonServerReady ? neonMirrorRes.projectedRows : 0,
         neonMirrorError: neonServerReady ? (neonMirrorRes.error || null) : null,
         supabaseServerConfigured: sbServerReady,
-        supabaseMirrorOk: sbServerReady ? supabaseMirrorRes.ok : false,
-        supabaseMirrorCount: sbServerReady ? supabaseMirrorRes.syncedCount : 0,
-        supabaseMirrorError: sbServerReady ? (supabaseMirrorRes.error || lastSupabaseMirrorError || null) : null,
+        supabaseMirrorOk: false,
+        supabaseMirrorCount: 0,
+        supabaseMirrorError: null,
         autoFailoverOnQuota: backupDbConfig.autoFailoverOnQuota,
         alwaysMirrorOnWrite: Boolean(backupDbConfig.alwaysMirrorOnWrite),
         payloadWarnKb: clampPayloadWarnKb(backupDbConfig.payloadWarnKb),
@@ -5933,32 +5900,22 @@ export async function createApp(options?: {
 
       void hydrateBackupDbConfigFromFirestore(verified.idToken).catch(() => {});
 
-      // Harmonized auto-pull across Neon Console & Supabase with NON-DESTRUCTIVE per-partition newest merge
+      // Harmonized auto-pull strictly from Neon Console (+ local /tmp cache)
       const neonReady = isNeonConfigured();
-      const sbReady = isSupabaseServerConfigured();
-      const [neonPull, sbPull] = await Promise.all([
-        neonReady
-          ? Promise.race([
-              loadWorkspaceFromNeon(requestedUid).catch(() => null),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
-            ])
-          : Promise.resolve(null),
-        sbReady
-          ? Promise.race([
-              pullPartitionsFromSupabaseServer(requestedUid, { timeoutMs: 4500 }).catch(() => null),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
-            ])
-          : Promise.resolve(null),
-      ]);
+      const sbReady = false;
+      const neonPull = neonReady
+        ? await Promise.race([
+            loadWorkspaceFromNeon(requestedUid).catch(() => null),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+          ])
+        : null;
 
       const mergedByPid = new Map<
         string,
-        { part: StoragePartitionRecord; updatedAtMs: number; source: "cache" | "neon" | "supabase" }
+        { part: StoragePartitionRecord; updatedAtMs: number; source: "cache" | "neon" }
       >();
       const neonPidSet = new Set<string>();
-      const sbPidSet = new Set<string>();
       const neonTsMap = new Map<string, number>();
-      const sbTsMap = new Map<string, number>();
 
       // Seed from local /tmp cache partition index first
       const cachedPartMap = userPartitionMaps.get(requestedUid);
@@ -5972,7 +5929,7 @@ export async function createApp(options?: {
       const considerMergedPart = (
         part: StoragePartitionRecord,
         tsMs: number,
-        source: "neon" | "supabase"
+        source: "neon"
       ) => {
         const cur = mergedByPid.get(part.partitionId);
         if (!cur || tsMs > cur.updatedAtMs) {
@@ -6016,22 +5973,11 @@ export async function createApp(options?: {
         }
       }
 
-      let sbHasData = false;
-      if (sbPull?.ok && sbPull.partitions.length > 0) {
-        sbHasData = true;
-        for (const p of sbPull.partitions) {
-          const safeTs = Number(sbPull.partitionTimestamps?.[p.partitionId] || sbPull.updatedAtMs || 0);
-          sbPidSet.add(p.partitionId);
-          sbTsMap.set(p.partitionId, safeTs);
-          considerMergedPart(p, safeTs, "supabase");
-        }
-      }
-
       const mergedFromSources = Array.from(
         new Set(Array.from(mergedByPid.values()).map((e) => e.source))
       );
 
-      if (mergedByPid.size > 0 && (neonHasData || sbHasData)) {
+      if (mergedByPid.size > 0 && neonHasData) {
         const mergedParts = Array.from(mergedByPid.values()).map((e) => e.part);
         const maxMergedMs = Array.from(mergedByPid.values()).reduce(
           (acc, e) => (e.updatedAtMs > acc ? e.updatedAtMs : acc),
@@ -6058,20 +6004,13 @@ export async function createApp(options?: {
         syncUserPartitionIndex(requestedUid, mergedParts, { replaceAll: true });
         schedulePersistUserBackups();
 
-        // Flag catch-up if either DB is missing or older on any merged partition
+        // Flag catch-up if Neon is missing or older on any merged partition
         if (neonReady) {
           const neonBehind = Array.from(mergedByPid.entries()).some(
             ([pid, entry]) =>
               !neonPidSet.has(pid) || (neonTsMap.get(pid) || 0) + 1000 < entry.updatedAtMs
           );
           if (neonBehind) serverUserNeonFullSynced.set(requestedUid, false);
-        }
-        if (sbReady) {
-          const sbBehind = Array.from(mergedByPid.entries()).some(
-            ([pid, entry]) =>
-              !sbPidSet.has(pid) || (sbTsMap.get(pid) || 0) + 1000 < entry.updatedAtMs
-          );
-          if (sbBehind) serverUserSupabaseFullSynced.set(requestedUid, false);
         }
       }
 
@@ -6357,9 +6296,7 @@ export async function createApp(options?: {
         }
       }
 
-      const supabaseMirrored = await mirrorMediaToSupabaseServer(requestedUid, nextRecord).catch(
-        () => false
-      );
+      const supabaseMirrored = false;
 
       res.json({
         ok: true,
@@ -6416,7 +6353,7 @@ export async function createApp(options?: {
       payloadWarnKb: clampPayloadWarnKb(backupDbConfig.payloadWarnKb),
       externalConfigured: isExternalBackupConfigured(backupDbConfig),
       githubServerConfigured: isGithubEnvBackupReady(backupDbConfig),
-      activeFailoverChain: ["neon", "supabase"],
+      activeFailoverChain: ["neon"],
       lastBackupFailoverAtIso,
       lastExternalMirrorAtIso,
       lastExternalMirrorOk,
@@ -6426,10 +6363,10 @@ export async function createApp(options?: {
       lastNeonMirrorOk: neonTel.lastMirrorOk,
       lastNeonMirrorError: neonTel.lastMirrorError,
       lastNeonMirrorCount: neonTel.lastMirrorCount,
-      supabaseServerConfigured: isSupabaseServerConfigured(),
-      lastSupabaseMirrorAtIso: lastSupabaseMirrorAtIso || null,
-      lastSupabaseMirrorOk,
-      lastSupabaseMirrorError: lastSupabaseMirrorError || null,
+      supabaseServerConfigured: false,
+      lastSupabaseMirrorAtIso: null,
+      lastSupabaseMirrorOk: null,
+      lastSupabaseMirrorError: null,
     });
   });
 
@@ -7284,45 +7221,22 @@ export async function createApp(options?: {
       return;
     }
     const neonReady = isNeonConfigured();
-    const sbReady = isSupabaseServerConfigured();
-    const normalizedForSb = rawPartitions.slice(0, 200).map((p: any) => ({
-      partitionId: String(p?.partitionId || ""),
-      panel: String(p?.panel || "sppg"),
-      kind: String(p?.kind || "panel_base"),
-      dateKey: p?.dateKey ? String(p.dateKey) : undefined,
-      data: p?.data ?? {},
-    }));
-
-    const [result, sbRes] = await Promise.all([
-      neonReady
-        ? syncPartitionsToNeon(authUser.uid, rawPartitions.slice(0, 200), {
-            email: authUser.email,
-            displayName:
-              typeof req.body?.displayName === "string" ? req.body.displayName : "",
-            namaSPPG:
-              typeof req.body?.namaSPPG === "string" ? req.body.namaSPPG : "",
-            role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
-            deletedPartitionIds,
-          })
-        : Promise.resolve({
-            ok: false,
-            syncedCount: 0,
-            projectedRows: 0,
-            error: "DATABASE_URL belum diatur di server.",
-          }),
-      sbReady
-        ? pushPartitionsToSupabaseServer(
-            authUser.uid,
-            normalizedForSb,
-            deletedPartitionIds,
-            { reason: "unified_dual_sync", timeoutMs: 9000 }
-          )
-        : Promise.resolve({
-            ok: false,
-            syncedCount: 0,
-            error: undefined as string | undefined,
-          }),
-    ]);
+    const result = neonReady
+      ? await syncPartitionsToNeon(authUser.uid, rawPartitions.slice(0, 200), {
+          email: authUser.email,
+          displayName:
+            typeof req.body?.displayName === "string" ? req.body.displayName : "",
+          namaSPPG:
+            typeof req.body?.namaSPPG === "string" ? req.body.namaSPPG : "",
+          role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
+          deletedPartitionIds,
+        })
+      : {
+          ok: false,
+          syncedCount: 0,
+          projectedRows: 0,
+          error: "DATABASE_URL belum diatur di server.",
+        };
 
     const isFullSyncRequest = Boolean(req.body?.forceFullMirror || req.body?.isFullSnapshot);
     if (neonReady && result.ok && isFullSyncRequest) {
@@ -7330,22 +7244,16 @@ export async function createApp(options?: {
     } else if (neonReady && !result.ok) {
       serverUserNeonFullSynced.set(authUser.uid, false);
     }
-    if (sbReady && sbRes.ok && isFullSyncRequest) {
-      serverUserSupabaseFullSynced.set(authUser.uid, true);
-    } else if (sbReady && !sbRes.ok) {
-      serverUserSupabaseFullSynced.set(authUser.uid, false);
-    }
 
-    const anyOk = Boolean(result.ok || sbRes.ok);
-    res.status(anyOk ? 200 : 400).json({
+    res.status(result.ok ? 200 : 400).json({
       ...result,
-      ok: anyOk,
+      ok: Boolean(result.ok),
       neonServerConfigured: neonReady,
       neonOk: Boolean(result.ok),
-      supabaseServerConfigured: sbReady,
-      supabaseMirrorOk: sbReady ? Boolean(sbRes.ok) : false,
-      supabaseMirrorCount: sbReady ? sbRes.syncedCount : 0,
-      supabaseMirrorError: sbReady ? sbRes.error || null : null,
+      supabaseServerConfigured: false,
+      supabaseMirrorOk: false,
+      supabaseMirrorCount: 0,
+      supabaseMirrorError: null,
     });
   });
 
@@ -7381,31 +7289,22 @@ export async function createApp(options?: {
       return;
     }
     const neonReady = isNeonConfigured();
-    const sbReady = isSupabaseServerConfigured();
-    const [result, sbReset] = await Promise.all([
-      neonReady
-        ? resetNeonUserData({
-            userId: authUser.uid,
-            resetAllUsers: wantsAll,
-          })
-        : Promise.resolve({ ok: true, clearedTables: 0, error: undefined }),
-      sbReady
-        ? deleteUserStatesFromSupabaseServer(authUser.uid, wantsAll)
-        : Promise.resolve({ ok: true, error: undefined }),
-    ]);
+    const result = neonReady
+      ? await resetNeonUserData({
+          userId: authUser.uid,
+          resetAllUsers: wantsAll,
+        })
+      : { ok: true, clearedTables: 0, error: undefined };
     if (wantsAll) {
       serverUserNeonFullSynced.clear();
-      serverUserSupabaseFullSynced.clear();
     } else {
       serverUserNeonFullSynced.delete(authUser.uid);
-      serverUserSupabaseFullSynced.delete(authUser.uid);
     }
-    const overallOk = Boolean(result.ok || (sbReady && sbReset.ok));
-    res.status(overallOk ? 200 : 400).json({
+    res.status(result.ok ? 200 : 400).json({
       ...result,
-      ok: overallOk,
-      supabaseResetOk: sbReady ? Boolean(sbReset.ok) : false,
-      supabaseConfigured: sbReady,
+      ok: Boolean(result.ok),
+      supabaseResetOk: false,
+      supabaseConfigured: false,
     });
   });
 
@@ -7415,23 +7314,15 @@ export async function createApp(options?: {
       res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
       return;
     }
-    const [neonRes, sbRes] = await Promise.all([
-      isNeonConfigured()
-        ? listNeonComments(authUser.uid)
-        : Promise.resolve({ ok: false, comments: [] }),
-      isSupabaseServerConfigured()
-        ? pullCommentsFromSupabaseServer(authUser.uid)
-        : Promise.resolve({ ok: false, comments: [] }),
-    ]);
-    const byId = new Map<string, any>();
-    for (const c of neonRes.comments || []) if (c?.id) byId.set(c.id, c);
-    for (const c of sbRes.comments || []) if (c?.id && !byId.has(c.id)) byId.set(c.id, c);
-    const merged = Array.from(byId.values())
-      .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
+    const neonRes = isNeonConfigured()
+      ? await listNeonComments(authUser.uid)
+      : { ok: false, comments: [] };
+    const merged = (neonRes.comments || [])
+      .filter((c: any) => c?.id)
+      .sort((a: any, b: any) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
       .slice(0, 50);
-    const anyOk = Boolean(neonRes.ok || sbRes.ok);
-    res.status(anyOk ? 200 : 400).json({
-      ok: anyOk,
+    res.status(neonRes.ok ? 200 : 400).json({
+      ok: Boolean(neonRes.ok),
       comments: merged,
     });
   });
@@ -7452,44 +7343,22 @@ export async function createApp(options?: {
       ? Number(req.body.createdAtMs)
       : Date.now();
     const neonReady = isNeonConfigured();
-    const sbReady = isSupabaseServerConfigured();
-    const [result, sbSaved] = await Promise.all([
-      neonReady
-        ? insertNeonComment({
-            id: commentId,
-            userId: authUser.uid,
-            comment: cleanComment,
-            authorName,
-            authorEmail: authUser.email,
-            role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
-            createdAtMs,
-          })
-        : Promise.resolve({ ok: false, id: commentId, error: undefined }),
-      sbReady && cleanComment
-        ? (async () => {
-            const cur = await pullCommentsFromSupabaseServer(authUser.uid);
-            const next = [
-              {
-                id: commentId,
-                userId: authUser.uid,
-                comment: cleanComment,
-                authorName,
-                authorEmail: authUser.email || "",
-                createdAt: new Date(createdAtMs).toISOString(),
-                createdAtMs,
-              },
-              ...(cur.comments || []).filter((c) => c?.id !== commentId),
-            ].slice(0, 50);
-            return saveCommentsToSupabaseServer(authUser.uid, next);
-          })()
-        : Promise.resolve(false),
-    ]);
-    const anyOk = Boolean(result.ok || sbSaved);
-    res.status(anyOk ? 200 : 400).json({
-      ok: anyOk,
+    const result = neonReady
+      ? await insertNeonComment({
+          id: commentId,
+          userId: authUser.uid,
+          comment: cleanComment,
+          authorName,
+          authorEmail: authUser.email,
+          role: authUser.isAdmin || authUser.isMainAdmin ? "ADMIN" : "USER",
+          createdAtMs,
+        })
+      : { ok: false, id: commentId, error: undefined };
+    res.status(result.ok ? 200 : 400).json({
+      ok: Boolean(result.ok),
       id: result.id || commentId,
       neonOk: Boolean(result.ok),
-      supabaseOk: Boolean(sbSaved),
+      supabaseOk: false,
     });
   });
 
@@ -7501,27 +7370,16 @@ export async function createApp(options?: {
     }
     const commentId = String(req.params.id || "");
     const neonReady = isNeonConfigured();
-    const sbReady = isSupabaseServerConfigured();
-    const [result, sbDeleted] = await Promise.all([
-      neonReady
-        ? deleteNeonComment({
-            userId: authUser.uid,
-            commentId,
-          })
-        : Promise.resolve({ ok: false, error: undefined }),
-      sbReady && /^[a-zA-Z0-9_-]{1,64}$/.test(commentId)
-        ? (async () => {
-            const cur = await pullCommentsFromSupabaseServer(authUser.uid);
-            const next = (cur.comments || []).filter((c) => c?.id !== commentId);
-            return saveCommentsToSupabaseServer(authUser.uid, next);
-          })()
-        : Promise.resolve(false),
-    ]);
-    const anyOk = Boolean(result.ok || sbDeleted);
-    res.status(anyOk ? 200 : 400).json({
-      ok: anyOk,
+    const result = neonReady
+      ? await deleteNeonComment({
+          userId: authUser.uid,
+          commentId,
+        })
+      : { ok: false, error: undefined };
+    res.status(result.ok ? 200 : 400).json({
+      ok: Boolean(result.ok),
       neonOk: Boolean(result.ok),
-      supabaseOk: Boolean(sbDeleted),
+      supabaseOk: false,
     });
   });
 

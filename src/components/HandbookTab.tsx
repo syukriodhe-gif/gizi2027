@@ -63,7 +63,7 @@ import { connectGoogleDrive, DriveSessionInfo, getDriveSession } from "../lib/go
 import { JUKNIS_RUJUKAN_LIST } from "../tkpiData";
 import WordPreviewModal, { WordDocxResult } from "./WordPreviewModal";
 import type { WordOrientation, WordPaperSize } from "./WordDownloadControl";
-import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
+import type { WorkspaceSaveSyncProps } from "./SaveLockStatusBar";
 
 interface HandbookTabProps {
   profile?: SPPGProfile;
@@ -1122,12 +1122,6 @@ export default function HandbookTab({
           </p>
         </div>
       </div>
-
-      <SaveLockStatusBar
-        saveSync={saveSync}
-        variant="banner"
-        className="no-print"
-      />
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Sidebar Navigation */}

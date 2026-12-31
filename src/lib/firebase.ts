@@ -1,4 +1,4 @@
-import { initializeApp } from "firebase/app";
+import { getApp, getApps, initializeApp } from "firebase/app";
 import {
   AppCheck,
   initializeAppCheck,
@@ -16,6 +16,7 @@ import {
 import {
   doc,
   getDocFromServer,
+  getFirestore,
   initializeFirestore,
   runTransaction,
   setLogLevel,
@@ -536,8 +537,8 @@ export function stripUndefinedDeep<T>(value: T): T {
   return cleaned as T;
 }
 
-// Initialize the Firebase App
-const app = initializeApp(resolvedFirebaseConfig);
+// Initialize the Firebase App (reuse existing default app if module is re-evaluated)
+const app = getApps().length > 0 ? getApp() : initializeApp(resolvedFirebaseConfig);
 
 export const initOrUpdateFirebaseAppCheck = (
   customSiteKey?: string,
@@ -592,14 +593,24 @@ initOrUpdateFirebaseAppCheck();
 // CRITICAL: Always pass resolved FIRESTORE_DATABASE_ID
 // Use experimentalForceLongPolling so Chrome Incognito, iOS Safari, Android mobile networks,
 // and Cloud Run / iframe environments never stall on WebChannel streaming negotiation.
-export const db = initializeFirestore(
-  app,
-  {
-    experimentalForceLongPolling: true,
-    ignoreUndefinedProperties: true,
-  },
-  FIRESTORE_DATABASE_ID
-);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      {
+        experimentalForceLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
+      FIRESTORE_DATABASE_ID
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    if (/already been called/i.test(msg)) {
+      return getFirestore(app, FIRESTORE_DATABASE_ID);
+    }
+    throw err;
+  }
+})();
 
 // Initialize Firebase Authentication with explicit durable persistence
 export const auth = getAuth(app);

@@ -50,7 +50,24 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
-      dedupe: ['react', 'react-dom'],
+      dedupe: [
+        'react',
+        'react-dom',
+        'firebase',
+        '@firebase/app',
+        '@firebase/component',
+        '@firebase/firestore',
+        '@firebase/auth',
+        '@firebase/app-check',
+      ],
+    },
+    optimizeDeps: {
+      include: [
+        'firebase/app',
+        'firebase/app-check',
+        'firebase/auth',
+        'firebase/firestore',
+      ],
     },
     build: {
       copyPublicDir: false,

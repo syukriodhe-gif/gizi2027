@@ -6857,14 +6857,6 @@ export default function FormSopTab({
               </button>
               <button
                 type="button"
-                onClick={handleSaveSopToArchive}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold transition shadow-xs cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Archive className="w-3.5 h-3.5" />
-                Simpan Arsip
-              </button>
-              <button
-                type="button"
                 disabled={isLocked}
                 onClick={() => {
                   if (!guardSopUnlocked()) return;
@@ -7815,36 +7807,6 @@ export default function FormSopTab({
               </div>
             )}
           </fieldset>
-        )}
-
-        {/* Archive Saved Confirmation Banner */}
-        {savedArchiveNotice && (
-          <div className="mx-3.5 mb-3.5 sm:mx-5 sm:mb-4 flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs">
-            <div className="flex items-center gap-2 font-semibold">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>{savedArchiveNotice}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {onGoToArsip && (
-                <button
-                  type="button"
-                  onClick={onGoToArsip}
-                  className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
-                >
-                  Buka Menu Arsip
-                  <ArrowRight className="w-3 h-3" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSavedArchiveNotice(null)}
-                className="p-1 text-emerald-700 hover:text-emerald-950 cursor-pointer"
-                aria-label="Tutup notifikasi arsip"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
         )}
       </div>
 

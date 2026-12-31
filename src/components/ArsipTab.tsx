@@ -582,6 +582,40 @@ export default function ArsipTab({
     setSingleDate(dateStr);
     setStartDate(dateStr);
     setEndDate(dateStr);
+    const matching = bundle.days.find((d) => d.dateStr === dateStr);
+    if (matching) {
+      setExpandedDayIds((prev) => ({
+        ...prev,
+        [`pm_${matching.id}`]: true,
+        [`menu_${matching.id}`]: true,
+        [`gizi_${matching.id}`]: true,
+        [`fc_${matching.id}`]: true,
+        [`nota_${matching.id}`]: true,
+        [`ikss_${matching.id}`]: true,
+        [`sop_${matching.id}`]: true,
+      }));
+    }
+  };
+
+  const sortedAllDates = useMemo(
+    () =>
+      [...bundle.days].sort(
+        (a, b) => a.dateStr.localeCompare(b.dateStr) || a.hariKe - b.hariKe
+      ),
+    [bundle.days]
+  );
+
+  const selectedDateEntry = useMemo(() => {
+    if (dateFilterMode !== "tunggal" || !singleDate) return null;
+    return sortedAllDates.find((d) => d.dateStr === singleDate) || null;
+  }, [dateFilterMode, singleDate, sortedAllDates]);
+
+  const jumpToFolderDetail = (folderId: StandardizedFolderId) => {
+    setActiveFolder(folderId);
+    const el = document.getElementById("arsip-folder-detail-section");
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
   };
 
   const handleSelectWeekDuration = (
@@ -2409,8 +2443,259 @@ export default function ArsipTab({
         </div>
       </div>
 
+      {/* PANEL ARSIP KHUSUS BERBASIS TANGGAL (KLIK TANGGAL -> TAMPILKAN SEMUA ISIAN & DOKUMEN) */}
+      <div className="bg-white rounded-2xl border border-indigo-200/80 p-4 sm:p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+              <Calendar className="w-4 h-4 text-indigo-600" />
+              Arsip Berdasarkan Tanggal ({sortedAllDates.length} Tanggal Tersedia)
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Klik salah satu tanggal yang telah dibuat untuk langsung menampilkan seluruh isian panel dan dokumen pada tanggal tersebut.
+            </p>
+          </div>
+          {dateFilterMode === "tunggal" && (
+            <button
+              type="button"
+              onClick={handleSelectAllDates}
+              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold transition cursor-pointer"
+            >
+              Tampilkan Semua Tanggal
+            </button>
+          )}
+        </div>
+
+        {sortedAllDates.length === 0 ? (
+          <div className="rounded-xl border border-dashed border-slate-200 bg-slate-50 p-5 text-center text-xs text-slate-500">
+            Belum ada tanggal perencanaan yang tercatat. Buat data di panel Master Menu, Penerima Manfaat, Food Cost, PO Bahan, IKSS, atau Form SOP untuk mulai melihat arsip per tanggal di sini.
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-2.5">
+            {sortedAllDates.map((d) => {
+              const isSelected = dateFilterMode === "tunggal" && singleDate === d.dateStr;
+              const hasPM = d.pm.totalPM > 0 || d.pmUraian.length > 0;
+              const hasMenu = d.menus.length > 0;
+              const hasGizi = d.nilaiGizi.length > 0;
+              const hasFC = d.foodCosts.length > 0;
+              const hasNota = d.notaItems.length > 0 || (d.notaSheets?.length || 0) > 0;
+              const hasIkss = d.ikssRows.length > 0 || (d.ikssPhotos?.length || 0) > 0;
+              const hasSop = d.sopRecords.length > 0;
+              const filledModules = [
+                hasPM ? "PM" : null,
+                hasMenu ? "Menu" : null,
+                hasGizi ? "Gizi" : null,
+                hasFC ? "FC" : null,
+                hasNota ? "PO" : null,
+                hasIkss ? "IKSS" : null,
+                hasSop ? "SOP" : null,
+              ].filter(Boolean) as string[];
+
+              return (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => {
+                    handleSelectSingleDate(d.dateStr);
+                    setActiveFolder("all");
+                  }}
+                  className={`text-left p-3 rounded-xl border transition cursor-pointer flex flex-col justify-between gap-2 ${
+                    isSelected
+                      ? "bg-indigo-600 text-white border-indigo-600 shadow-sm ring-2 ring-indigo-300"
+                      : "bg-slate-50/70 hover:bg-indigo-50/60 border-slate-200 hover:border-indigo-300 text-slate-800"
+                  }`}
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wide ${
+                          isSelected ? "text-indigo-100" : "text-indigo-600"
+                        }`}
+                      >
+                        Hari Ke-{d.hariKe}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold tabular-nums px-1.5 py-0.5 rounded-md ${
+                          isSelected
+                            ? "bg-white/20 text-white"
+                            : "bg-white border border-slate-200 text-slate-600"
+                        }`}
+                      >
+                        {filledModules.length}/7
+                      </span>
+                    </div>
+                    <div className="text-xs font-extrabold leading-tight">
+                      {formatIndonesianDate(d.dateStr) || d.dateStr}
+                    </div>
+                    <div
+                      className={`text-[10px] truncate ${
+                        isSelected ? "text-indigo-100" : "text-slate-500"
+                      }`}
+                    >
+                      {d.primaryMenuName || "Belum ada nama menu"}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {filledModules.length > 0 ? (
+                      filledModules.map((mod) => (
+                        <span
+                          key={mod}
+                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                            isSelected
+                              ? "bg-white/20 text-white"
+                              : "bg-white border border-slate-200 text-slate-700"
+                          }`}
+                        >
+                          {mod}
+                        </span>
+                      ))
+                    ) : (
+                      <span
+                        className={`text-[9px] italic ${
+                          isSelected ? "text-indigo-100" : "text-slate-400"
+                        }`}
+                      >
+                        Belum terisi
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* RINGKASAN LENGKAP SEMUA PANEL & DOKUMEN UNTUK TANGGAL TERPILIH */}
+        {selectedDateEntry && (
+          <div className="pt-3 border-t border-slate-200 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-indigo-100 text-indigo-800 text-xs font-extrabold">
+                  <Calendar className="w-3.5 h-3.5" />
+                  {formatIndonesianDate(selectedDateEntry.dateStr) || selectedDateEntry.dateStr}
+                </span>
+                <span className="text-xs font-bold text-slate-700">
+                  · Semua Isian Panel &amp; Dokumen (Hari Ke-{selectedDateEntry.hariKe})
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveFolder("all")}
+                className="text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+              >
+                Tampilkan Semua Tabel Detail ↓
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
+              {[
+                {
+                  id: "penerima_manfaat" as StandardizedFolderId,
+                  label: "Penerima Manfaat",
+                  metric: `${selectedDateEntry.pm.totalPM.toLocaleString("id-ID")} PM`,
+                  sub: `${selectedDateEntry.pmUraian.length} unit/sekolah · Alergi: ${selectedDateEntry.pm.totalAlergi}`,
+                  filled: selectedDateEntry.pm.totalPM > 0 || selectedDateEntry.pmUraian.length > 0,
+                },
+                {
+                  id: "master_menu" as StandardizedFolderId,
+                  label: "Master Menu",
+                  metric: `${selectedDateEntry.menus.length} menu`,
+                  sub: selectedDateEntry.primaryMenuName || "Belum ada menu terisi",
+                  filled: selectedDateEntry.menus.length > 0,
+                },
+                {
+                  id: "nilai_gizi" as StandardizedFolderId,
+                  label: "Nilai Gizi",
+                  metric: `${selectedDateEntry.nilaiGizi.length} baris`,
+                  sub:
+                    selectedDateEntry.nilaiGizi[0]
+                      ? `${Math.round(selectedDateEntry.nilaiGizi[0].energi)} kkal · P ${selectedDateEntry.nilaiGizi[0].protein.toFixed(1)} g`
+                      : "Belum dihitung",
+                  filled: selectedDateEntry.nilaiGizi.length > 0,
+                },
+                {
+                  id: "food_cost" as StandardizedFolderId,
+                  label: "Food Cost",
+                  metric: formatRupiah(
+                    selectedDateEntry.foodCosts.reduce((s, f) => s + (f.totalBiaya || 0), 0)
+                  ),
+                  sub: `${selectedDateEntry.foodCosts.length} kelompok bahan`,
+                  filled: selectedDateEntry.foodCosts.length > 0,
+                },
+                {
+                  id: "nota_pesanan" as StandardizedFolderId,
+                  label: "PO Bahan / Nota",
+                  metric: formatRupiah(selectedDateEntry.notaTotalBelanja || 0),
+                  sub: `${selectedDateEntry.notaItems.length} item · ${selectedDateEntry.notaSheets?.length || 0} lembar`,
+                  filled:
+                    selectedDateEntry.notaItems.length > 0 ||
+                    (selectedDateEntry.notaSheets?.length || 0) > 0,
+                },
+                {
+                  id: "ikss" as StandardizedFolderId,
+                  label: "Menu IKSS & Foto",
+                  metric: `${selectedDateEntry.ikssRows.length} baris`,
+                  sub: `${selectedDateEntry.ikssPhotos?.length || 0} foto · ${filteredSavedIkssArchives.length} dok tersimpan`,
+                  filled:
+                    selectedDateEntry.ikssRows.length > 0 ||
+                    (selectedDateEntry.ikssPhotos?.length || 0) > 0 ||
+                    filteredSavedIkssArchives.length > 0,
+                },
+                {
+                  id: "form_sop" as StandardizedFolderId,
+                  label: "Form SOP",
+                  metric: `${selectedDateEntry.sopRecords.length} rekaman`,
+                  sub: `${filteredSavedSopArchives.length} dok tersimpan`,
+                  filled:
+                    selectedDateEntry.sopRecords.length > 0 ||
+                    filteredSavedSopArchives.length > 0,
+                },
+              ].map((card) => (
+                <div
+                  key={card.id}
+                  className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
+                    card.filled
+                      ? "bg-emerald-50/40 border-emerald-200"
+                      : "bg-slate-50/60 border-slate-200"
+                  }`}
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-[11px] font-bold text-slate-700">
+                        {card.label}
+                      </span>
+                      <span
+                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md ${
+                          card.filled
+                            ? "bg-emerald-100 text-emerald-800"
+                            : "bg-slate-200 text-slate-600"
+                        }`}
+                      >
+                        {card.filled ? "Terisi" : "Kosong"}
+                      </span>
+                    </div>
+                    <div className="text-sm font-extrabold text-slate-900 tabular-nums">
+                      {card.metric}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">{card.sub}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => jumpToFolderDetail(card.id)}
+                    className="self-start inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+                  >
+                    <Eye className="w-3 h-3" />
+                    Lihat Detail
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* 9 STANDARDIZED ARCHIVE FOLDERS GRID */}
-      <div className="space-y-3">
+      <div id="arsip-folder-detail-section" className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
             <Folder className="w-4 h-4 text-indigo-600" />

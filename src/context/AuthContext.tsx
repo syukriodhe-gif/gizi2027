@@ -55,11 +55,6 @@ import {
   exchangeGoogleIdTokenForSupabaseSession,
   signOutSupabaseSession,
 } from "../lib/supabaseSync.ts";
-import {
-  clearSheetsSession,
-  getIsSheetsConnecting,
-  loadGlobalSheetSyncConfig,
-} from "../lib/googleSheetsSync.ts";
 import { safeWriteStorage } from "../lib/workspaceBackup";
 import {
   buildDeviceRecord,
@@ -93,9 +88,9 @@ const lookupEmailInLinkedSpreadsheet = async (email: string): Promise<Record<str
   if (!cleanEmail) return null;
   const runLookup = async (): Promise<Record<string, any> | null> => {
     try {
-      await loadGlobalSheetSyncConfig().catch(() => null);
       const idToken = await getQuickIdToken(1600);
       if (!idToken) return null;
+      return null;
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 3000);
       const res = await fetch(
@@ -1992,7 +1987,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         auth,
         async (currentUser) => {
           if (!active) return;
-          if (getIsDriveConnecting() || getIsSheetsConnecting()) {
+          if (getIsDriveConnecting()) {
             settleBoot();
             return;
           }
@@ -2029,7 +2024,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               );
             } else {
               clearDriveSession();
-              clearSheetsSession();
               updateSession(null, null);
             }
           } catch (authCbErr) {
@@ -2060,7 +2054,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   // Complete Google Sign-In redirect results & support one-shot ?authRedirect=1 when opened in a new top-level tab
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (getIsDriveConnecting() || getIsSheetsConnecting()) return;
+    if (getIsDriveConnecting()) return;
     if (safeStorageGet("custom_logged_in_uid") === DEMO_UID) return;
 
     let cancelled = false;
@@ -3088,7 +3082,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const resetStuckSession = async () => {
     try {
       clearDriveSession();
-      clearSheetsSession();
       safeStorageRemove(DEMO_EXPIRES_KEY);
       safeStorageRemove("simulated_user_email");
       safeStorageRemove("custom_logged_in_uid");
@@ -3117,7 +3110,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const signOutUser = async () => {
     try {
       clearDriveSession();
-      clearSheetsSession();
       try {
         sessionStorage.removeItem(AUTH_REDIRECT_GUARD_KEY);
       } catch {}

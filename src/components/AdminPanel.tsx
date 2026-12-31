@@ -78,7 +78,6 @@ import {
   MoreHorizontal,
 } from "lucide-react";
 import { DeviceRecord, formatDeviceShortLabel } from "../lib/deviceTracker.ts";
-import { downloadUsersCsv } from "../lib/googleSheetsSync.ts";
 import { DEFAULT_SIGNATURE_CONFIG, SPPGProfile } from "../types.ts";
 import {
   AllUsersBackupEntry,
@@ -4180,19 +4179,6 @@ export default function AdminPanel({
                   >
                     <Sliders className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                     <span>Setup DB Cadangan</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setHeaderMenuOpen(false);
-                      downloadUsersCsv(users);
-                    }}
-                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <Download className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                    <span className="tabular-nums">Ekspor CSV ({stats.total})</span>
                   </button>
 
                   {onUploadGlobalLogo && (

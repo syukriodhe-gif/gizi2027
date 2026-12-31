@@ -6,7 +6,7 @@
 import { GoogleAuthProvider, onAuthStateChanged, signInWithPopup } from "firebase/auth";
 import { auth } from "./firebase";
 import { GOOGLE_DOCS_SCOPE, GOOGLE_DRIVE_SCOPE } from "./googleDrive";
-import { GOOGLE_SHEETS_SCOPE } from "./googleSheetsSync";
+const GOOGLE_SHEETS_SCOPE = "https://www.googleapis.com/auth/spreadsheets";
 
 export const GMAIL_SCOPES = [
   "https://mail.google.com/",

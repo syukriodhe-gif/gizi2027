@@ -67,7 +67,6 @@ import NotaPesananLogistikTab from "./components/NotaPesananLogistikTab";
 import RujukanJuknisTab from "./components/RujukanJuknisTab";
 import HandbookTab from "./components/HandbookTab";
 import ArsipTab from "./components/ArsipTab";
-import CommentsPanel from "./components/CommentsPanel";
 import IkssMenuTab from "./components/IkssMenuTab";
 import FormSopTab from "./components/FormSopTab";
 import AdminPanel from "./components/AdminPanel";
@@ -463,7 +462,7 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<string>(() => {
     const saved = safeReadWorkspaceStorage("sisper_active_tab") || "dashboard";
-    return saved === "database" ? "dashboard" : saved;
+    return saved === "database" || saved === "comments" ? "dashboard" : saved;
   });
   const [tkpiSearchQuery, setTkpiSearchQuery] = useState<string>("");
 
@@ -8811,8 +8810,7 @@ export default function App() {
     { id: "notalogistik", label: "PO Bahan", shortLabel: "PO Bahan", icon: FileText, color: "text-orange-500", group: "utama", hint: "Nota bahan baku & bumbu" },
     { id: "ikss", label: "Menu IKSS", shortLabel: "IKSS", icon: ClipboardList, color: "text-emerald-600", group: "dokumen", hint: "Rekap nilai gizi & foto" },
     { id: "sop", label: "Form SOP", shortLabel: "SOP", icon: ClipboardCheck, color: "text-teal-600", group: "dokumen", hint: "Organoleptik, sampel & suhu" },
-    { id: "arsip", label: "Arsip Dokumen", shortLabel: "Arsip", icon: Archive, color: "text-indigo-600", group: "dokumen", hint: "Unduh PDF & Word lengkap" },
-    { id: "comments", label: "Komentar", shortLabel: "Komentar", icon: MessageCircle, color: "text-sky-600", group: "dokumen", hint: "Catat komentar & umpan balik" },
+    { id: "arsip", label: "Arsip Dokumen", shortLabel: "Arsip", icon: Archive, color: "text-indigo-600", group: "dokumen", hint: "Lihat semua isian & dokumen per tanggal" },
     { id: "tkpi", label: "Database TKPI 2020", shortLabel: "TKPI", icon: Database, color: "text-rose-500", group: "referensi", hint: "Katalog bahan & nilai gizi" },
     { id: "handbook", label: "Handbook", shortLabel: "Handbook", icon: Book, color: "text-indigo-500", group: "referensi", hint: "Cover & pedoman SPPG" },
     ...(isAdminUser
@@ -8824,7 +8822,14 @@ export default function App() {
     navTabItems.find((t) => t.id === activeTab) || navTabItems[0];
 
   const handleSelectNavTab = (tabId: string) => {
-    const resolvedTab = tabId === "database" ? (isAdminUser ? "admin" : "dashboard") : tabId;
+    const resolvedTab =
+      tabId === "database"
+        ? isAdminUser
+          ? "admin"
+          : "dashboard"
+        : tabId === "comments"
+        ? "dashboard"
+        : tabId;
     runAutoDocumentArchiveNow();
     flushPendingWorkspaceWrites();
     setActiveTab(resolvedTab);
@@ -10998,14 +11003,6 @@ export default function App() {
                 handbookCover={handbookCover}
                 onHandbookCoverChange={handleHandbookCoverChangeSync}
                 saveSync={saveSyncProps}
-              />
-            )}
-
-            {activeTab === "comments" && (
-              <CommentsPanel
-                userId={user?.uid}
-                authorName={user?.displayName || profile?.namaKepala || ""}
-                authorEmail={user?.email || ""}
               />
             )}
 

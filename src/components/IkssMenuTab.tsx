@@ -4525,7 +4525,7 @@ export default function IkssMenuTab({
               )}
             </h2>
             <p className="text-xs text-slate-500">
-              Terhubung otomatis dengan <strong>Profil SPPG</strong>, <strong>Master Menu</strong>, <strong>Penerima Manfaat</strong>, dan <strong>Food Cost</strong>. Dapat menampilkan beberapa lembar kerja sekaligus sesuai Kelompok Sasaran yang dipilih dan disimpan ke Menu Arsip.
+              Terhubung otomatis dengan <strong>Profil SPPG</strong>, <strong>Master Menu</strong>, <strong>Penerima Manfaat</strong>, dan <strong>Food Cost</strong>. Dapat menampilkan beberapa lembar kerja sekaligus sesuai Kelompok Sasaran yang dipilih.
             </p>
           </div>
 
@@ -4625,14 +4625,6 @@ export default function IkssMenuTab({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={handleSaveIkssToArchive}
-              className="px-3 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shadow-xs"
-            >
-              <Archive className="w-3.5 h-3.5" />
-              Simpan Arsip
-            </button>
-            <button
-              type="button"
               onClick={handleExportExcel}
               className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
             >
@@ -4653,35 +4645,6 @@ export default function IkssMenuTab({
             />
           </div>
         </div>
-
-        {/* Saved Archive Confirmation Banner */}
-        {savedArchiveNotice && (
-          <div className="px-3.5 py-2.5 rounded-xl bg-teal-50 border border-teal-200 text-teal-950 text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-teal-600 shrink-0" />
-              <span>{savedArchiveNotice}</span>
-            </div>
-            <div className="flex items-center gap-2">
-              {onGoToArsip && (
-                <button
-                  type="button"
-                  onClick={onGoToArsip}
-                  className="px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                >
-                  <span>Buka Menu Arsip</span>
-                  <ArrowRight className="w-3 h-3" />
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setSavedArchiveNotice(null)}
-                className="p-1 rounded-lg hover:bg-teal-100 text-teal-700 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* PANEL PENAMPIL LEMBAR KERJA (ALWAYS VISIBLE) */}
         <div className="p-3.5 rounded-xl bg-slate-50/90 border border-slate-200 space-y-2.5">

@@ -3210,10 +3210,24 @@ export default function App() {
 
       syncPendingDirtyListState();
       const keysToWrite = Object.keys(entriesToCommit);
+      const unsyncedServerPartsPre = allPartitions.filter((p) => {
+        const ser = serializedAllPartById[p.partitionId];
+        if (ser === undefined) return false;
+        return syncedServerPartitionBaselineRef.current[p.partitionId] !== ser;
+      });
+      const needsServerMirrorOnly =
+        keysToWrite.length === 0 &&
+        partitionsToCommit.length === 0 &&
+        deletedPartitionIds.length === 0 &&
+        unsyncedServerPartsPre.length > 0 &&
+        !isServerBackupEndpointUnavailable("/api/backup/user") &&
+        Boolean(backupDbStatus.neonServerConfigured || supabaseSyncState.serverFailoverConfigured);
+
       if (
         keysToWrite.length === 0 &&
         partitionsToCommit.length === 0 &&
-        deletedPartitionIds.length === 0
+        deletedPartitionIds.length === 0 &&
+        !needsServerMirrorOnly
       ) {
         // Prune any stale pending dirty keys whose live value already equals synced baseline
         const cleanedStale: string[] = [];
@@ -3271,15 +3285,24 @@ export default function App() {
         dirtyDateKeysToCommit.push(activePlanningDateKeyRef.current);
       }
 
-      const commitPromise = commitPartitionsTransaction(partitionsToCommit, {
-        keepalive: opts?.keepalive,
-        forcePartitionIds: Array.from(forcePartSet),
-        deletedPartitionIds,
-        changedKeys: keysToWrite,
-        reason: opts?.keepalive ? "page_exit_partition_atomic" : "workspace_partition_atomic",
-        idToken: sharedToken,
-        bypassQuotaCooldown: opts?.bypassQuotaCooldown,
-      });
+      const commitPromise = needsServerMirrorOnly
+        ? Promise.resolve({
+            ok: true as const,
+            committedPartitionIds: [] as string[],
+            deletedPartitionIds: [] as string[],
+            quotaExceeded: false,
+            authExpired: false,
+            error: undefined as string | undefined,
+          })
+        : commitPartitionsTransaction(partitionsToCommit, {
+            keepalive: opts?.keepalive,
+            forcePartitionIds: Array.from(forcePartSet),
+            deletedPartitionIds,
+            changedKeys: keysToWrite,
+            reason: opts?.keepalive ? "page_exit_partition_atomic" : "workspace_partition_atomic",
+            idToken: sharedToken,
+            bypassQuotaCooldown: opts?.bypassQuotaCooldown,
+          });
 
       const unsyncedServerParts = allPartitions.filter((p) => {
         const ser = serializedAllPartById[p.partitionId];
@@ -3317,7 +3340,7 @@ export default function App() {
               "/api/backup/user",
               buildBackupPayload(isFailover),
               sharedToken,
-              { keepalive: Boolean(opts?.keepalive), timeoutMs: isFailover ? 6000 : 4000 }
+              { keepalive: Boolean(opts?.keepalive), timeoutMs: isFailover ? 18000 : 15000 }
             ).then((res) => {
               if (res.ok) {
                 setServerBackupUpdatedAtMs(res.updatedAtMs || snap.updatedAtMs || Date.now());
@@ -3403,13 +3426,72 @@ export default function App() {
 
       isFlushInFlightRef.current = true;
       try {
-      // Do NOT block primary Firestore save on optional /api/backup/user mirror
+      // Run /api/backup/user (Neon + Supabase) concurrently WITHOUT blocking primary Firestore save,
+      // and handle its completion directly so failed writes auto-retry fast and status stays truthful.
+      let mirrorSettled = false;
+      let mirrorSettledOk = false;
+      let mirrorSettledLabel = "";
+      let mirrorSettledNeonActive: boolean | undefined;
+      let mirrorSettledSbActive: boolean | undefined;
+
       const backupWrite: Promise<ServerBackupResponse> =
         !cooldownAlreadyActive && serverEndpointActive && serverPartsNeedSync
           ? runServerBackupMirror(false)
           : Promise.resolve({ ok: false, endpointUnavailable: !serverEndpointActive });
-      if (!cooldownAlreadyActive) {
-        void backupWrite.catch(() => {});
+      if (!cooldownAlreadyActive && serverEndpointActive && serverPartsNeedSync) {
+        void backupWrite
+          .then((mirrorRes) => {
+            mirrorSettled = true;
+            mirrorSettledNeonActive = mirrorRes.neonServerConfigured;
+            mirrorSettledSbActive = mirrorRes.supabaseServerConfigured;
+            if (mirrorRes.endpointUnavailable) return;
+            const neonOk = !mirrorRes.neonServerConfigured || Boolean(mirrorRes.neonMirrorOk);
+            const sbOk = !mirrorRes.supabaseServerConfigured || Boolean(mirrorRes.supabaseMirrorOk);
+            const anyServerDbConfigured = Boolean(
+              mirrorRes.neonServerConfigured || mirrorRes.supabaseServerConfigured
+            );
+            if (mirrorRes.ok && anyServerDbConfigured && neonOk && sbOk) {
+              mirrorSettledOk = true;
+              mirrorSettledLabel =
+                mirrorRes.neonServerConfigured && mirrorRes.supabaseServerConfigured
+                  ? "Tersimpan · Neon & Supabase"
+                  : mirrorRes.neonServerConfigured
+                    ? "Tersimpan · Neon Console"
+                    : "Tersimpan · Supabase";
+              if (pendingDirtyKeysRef.current.size === 0) {
+                setCloudStatusMessage(mirrorSettledLabel);
+              }
+              return;
+            }
+            if (!mirrorRes.ok || (anyServerDbConfigured && (!neonOk || !sbOk))) {
+              mirrorSettledOk = false;
+              mirrorSettledLabel =
+                mirrorRes.neonServerConfigured && !neonOk && mirrorRes.supabaseServerConfigured && !sbOk
+                  ? "Menyinkronkan Ulang Neon & Supabase..."
+                  : mirrorRes.neonServerConfigured && !neonOk
+                    ? "Menyinkronkan Ulang ke Neon..."
+                    : mirrorRes.supabaseServerConfigured && !sbOk
+                      ? "Menyinkronkan Ulang ke Supabase..."
+                      : !anyServerDbConfigured
+                        ? "Tersimpan Awan · Neon/Supabase Belum Diset"
+                        : "Menyinkronkan Ulang ke Server...";
+              if (pendingDirtyKeysRef.current.size === 0) {
+                setCloudStatusMessage(mirrorSettledLabel);
+              }
+              if (
+                anyServerDbConfigured &&
+                !opts?.keepalive &&
+                (typeof navigator === "undefined" || navigator.onLine !== false) &&
+                !retrySyncTimerRef.current
+              ) {
+                retrySyncTimerRef.current = setTimeout(() => {
+                  retrySyncTimerRef.current = null;
+                  void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
+                }, 2500);
+              }
+            }
+          })
+          .catch(() => {});
       }
 
       const txRes = await commitPromise;
@@ -3477,11 +3559,29 @@ export default function App() {
 
         markDatesSynced(
           dirtyDateKeysToCommit,
-          backupRes.ok ? "both" : "primary",
+          backupRes.ok || mirrorSettledOk ? "both" : "primary",
           flushNowMs
         );
         if (pendingDirtyKeysRef.current.size === 0) {
           retryAttemptRef.current = 0;
+          const neonActive = Boolean(
+            mirrorSettledNeonActive ??
+              backupRes.neonServerConfigured ??
+              backupDbStatus.neonServerConfigured
+          );
+          const sbActive = Boolean(
+            mirrorSettledSbActive ??
+              backupRes.supabaseServerConfigured ??
+              supabaseSyncState.serverFailoverConfigured
+          );
+          const defaultSyncedMsg =
+            neonActive && sbActive
+              ? "Menyinkronkan ke Neon & Supabase..."
+              : neonActive
+                ? "Menyinkronkan ke Neon Console..."
+                : sbActive
+                  ? "Menyinkronkan ke Supabase..."
+                  : "Tersimpan Awan · Neon/Supabase Belum Diset";
           setCloudStatusMessage(
             opts?.isLocalStorageFull
               ? backupRes.activeFailoverTarget === "neon"
@@ -3489,7 +3589,17 @@ export default function App() {
                 : backupRes.activeFailoverTarget === "supabase"
                   ? "Tersimpan Otomatis di Supabase"
                   : "Tersimpan di Perangkat · Menunggu Neon/Supabase"
-              : "Tersimpan · Neon & Supabase"
+              : mirrorSettled && mirrorSettledLabel
+                ? mirrorSettledLabel
+                : !cooldownAlreadyActive && serverPartsNeedSync && (neonActive || sbActive)
+                  ? defaultSyncedMsg
+                  : backupRes.ok && neonActive && sbActive && backupRes.neonMirrorOk && backupRes.supabaseMirrorOk
+                    ? "Tersimpan · Neon & Supabase"
+                    : backupRes.ok && neonActive && backupRes.neonMirrorOk
+                      ? "Tersimpan · Neon Console"
+                      : backupRes.ok && sbActive && backupRes.supabaseMirrorOk
+                        ? "Tersimpan · Supabase"
+                        : defaultSyncedMsg
           );
           if (!isScopedFlush) {
             try {
@@ -3525,6 +3635,7 @@ export default function App() {
         sharedToken &&
         (!backupRes.ok ||
           (backupRes.externalConfigured && !backupRes.externalMirrorOk) ||
+          (backupRes.neonServerConfigured && !backupRes.neonMirrorOk) ||
           (backupRes.supabaseServerConfigured && !backupRes.supabaseMirrorOk))
       ) {
         const failoverRes = await sendServerBackupWithFailoverDetail(
@@ -3648,7 +3759,7 @@ export default function App() {
           queuedFlushPendingRef.current = false;
           setTimeout(() => {
             void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
-          }, 25);
+          }, 0);
         }
       }
     },
@@ -3666,6 +3777,8 @@ export default function App() {
       syncPendingDirtyListState,
       backupDbStatus.provider,
       backupDbStatus.autoBackfillPrimary,
+      backupDbStatus.neonServerConfigured,
+      supabaseSyncState.serverFailoverConfigured,
       userProfile?.namaLengkap,
       userProfile?.namaSPPG,
       refreshDurableVaultStats,
@@ -3737,7 +3850,7 @@ export default function App() {
     atomicBatchTimerRef.current = setTimeout(() => {
       atomicBatchTimerRef.current = null;
       void flushPendingWorkspaceWritesRef.current?.();
-    }, 100);
+    }, 80);
     return null;
   };
 

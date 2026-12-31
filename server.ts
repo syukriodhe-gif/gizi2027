@@ -1187,11 +1187,19 @@ const serverUserNeonFullSynced = new Map<string, boolean>();
 const serverUserSupabaseFullSynced = new Map<string, boolean>();
 
 const resolveSupabaseServerConfig = (): { url: string; serviceRoleKey: string } | null => {
-  const serviceRoleKey = String(process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  const serviceRoleKey = String(
+    process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_SECRET_KEY || ""
+  )
+    .trim()
+    .replace(/^['"]|['"]$/g, "")
+    .replace(/^Bearer\s+/i, "")
+    .trim();
   if (!serviceRoleKey) return null;
   const rawUrl = String(
     process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "https://zxrstgpiwkqsajkxdgun.supabase.co"
   )
+    .trim()
+    .replace(/^['"]|['"]$/g, "")
     .trim()
     .replace(/\/rest\/v1\/?$/i, "")
     .replace(/\/auth\/v1\/?$/i, "")
@@ -1209,6 +1217,32 @@ const resolveSupabaseServerConfig = (): { url: string; serviceRoleKey: string } 
   } catch {
     return null;
   }
+};
+
+const buildSupabaseServerHeaders = (
+  cfg: { serviceRoleKey: string },
+  extra?: Record<string, string>
+): Record<string, string> => {
+  const isNewSecretKey = /^sb_secret_/i.test(cfg.serviceRoleKey);
+  return {
+    apikey: cfg.serviceRoleKey,
+    ...(isNewSecretKey ? {} : { Authorization: `Bearer ${cfg.serviceRoleKey}` }),
+    ...extra,
+  };
+};
+
+const formatSupabaseHttpError = (status: number, errText: string): string => {
+  const raw = String(errText || "").slice(0, 220);
+  if (status === 401 || status === 403) {
+    return `HTTP ${status}: Kunci Supabase ditolak. Pastikan SUPABASE_SERVICE_ROLE_KEY / SUPABASE_SECRET_KEY sesuai proyek aktif.`;
+  }
+  if (
+    status === 404 ||
+    /PGRST205|Could not find the table|relation .*user_states.* does not exist/i.test(raw)
+  ) {
+    return `HTTP ${status}: Tabel public.user_states belum ada di Supabase. Jalankan supabase/schema.sql di SQL Editor Supabase.`;
+  }
+  return `HTTP ${status}: ${raw}`;
 };
 
 const isSupabaseServerConfigured = (): boolean => Boolean(resolveSupabaseServerConfig());
@@ -1372,48 +1406,53 @@ async function pushPartitionsToSupabaseServer(
     });
   }
 
-  const headers: Record<string, string> = {
+  const headers: Record<string, string> = buildSupabaseServerHeaders(cfg, {
     "Content-Type": "application/json",
-    apikey: cfg.serviceRoleKey,
-    Authorization: `Bearer ${cfg.serviceRoleKey}`,
     Prefer: "resolution=merge-duplicates,return=minimal",
-  };
+  });
 
   try {
-    // Batch upserts to stay safely within HTTP body limits
-    let batch: typeof rowsToUpsert = [];
-    let batchBytes = 0;
-    const flushBatch = async () => {
-      if (batch.length === 0) return;
+    // Group upserts into bounded HTTP batches and flush with limited concurrency for fast initial catch-up
+    const batches: Array<typeof rowsToUpsert> = [];
+    let currentBatch: typeof rowsToUpsert = [];
+    let currentBytes = 0;
+
+    for (const r of rowsToUpsert) {
+      const sz = Buffer.byteLength(r.data, "utf8") + 256;
+      if (currentBatch.length > 0 && (currentBytes + sz > 3_200_000 || currentBatch.length >= 40)) {
+        batches.push(currentBatch);
+        currentBatch = [];
+        currentBytes = 0;
+      }
+      currentBatch.push(r);
+      currentBytes += sz;
+    }
+    if (currentBatch.length > 0) batches.push(currentBatch);
+
+    const flushSingleBatch = async (batchRows: typeof rowsToUpsert) => {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const resp = await fetch(`${cfg.url}/rest/v1/user_states?on_conflict=user_id,state_key`, {
           method: "POST",
           headers,
-          body: JSON.stringify(batch),
+          body: JSON.stringify(batchRows),
           signal: controller.signal,
         });
         if (!resp.ok) {
           const errText = await resp.text().catch(() => "");
-          throw new Error(`HTTP ${resp.status}: ${errText.slice(0, 180)}`);
+          throw new Error(formatSupabaseHttpError(resp.status, errText));
         }
       } finally {
         clearTimeout(timer);
       }
-      batch = [];
-      batchBytes = 0;
     };
 
-    for (const r of rowsToUpsert) {
-      const sz = Buffer.byteLength(r.data, "utf8") + 256;
-      if (batch.length > 0 && (batchBytes + sz > 3_200_000 || batch.length >= 40)) {
-        await flushBatch();
-      }
-      batch.push(r);
-      batchBytes += sz;
+    const MAX_CONCURRENT_BATCHES = 3;
+    for (let i = 0; i < batches.length; i += MAX_CONCURRENT_BATCHES) {
+      const slice = batches.slice(i, i + MAX_CONCURRENT_BATCHES);
+      await Promise.all(slice.map((b) => flushSingleBatch(b)));
     }
-    await flushBatch();
 
     if (keysToDelete.length > 0) {
       const safeDeleteKeys = keysToDelete.filter((k) =>
@@ -1429,10 +1468,7 @@ async function pushPartitionsToSupabaseServer(
         try {
           await fetch(delUrl.toString(), {
             method: "DELETE",
-            headers: {
-              apikey: cfg.serviceRoleKey,
-              Authorization: `Bearer ${cfg.serviceRoleKey}`,
-            },
+            headers: buildSupabaseServerHeaders(cfg),
             signal: controller.signal,
           });
         } finally {
@@ -1487,14 +1523,18 @@ async function pullPartitionsFromSupabaseServer(
     url.searchParams.set("limit", "400");
     const resp = await fetch(url.toString(), {
       method: "GET",
-      headers: {
-        apikey: cfg.serviceRoleKey,
-        Authorization: `Bearer ${cfg.serviceRoleKey}`,
-      },
+      headers: buildSupabaseServerHeaders(cfg),
       signal: controller.signal,
     });
     if (!resp.ok) {
-      return { ok: false, partitions: [], partitionTimestamps: {}, updatedAtMs: 0, error: `HTTP ${resp.status}` };
+      const errText = await resp.text().catch(() => "");
+      return {
+        ok: false,
+        partitions: [],
+        partitionTimestamps: {},
+        updatedAtMs: 0,
+        error: formatSupabaseHttpError(resp.status, errText),
+      };
     }
     const rows = (await resp.json().catch(() => [])) as Array<{
       state_key?: string;
@@ -1591,14 +1631,12 @@ async function deleteUserStatesFromSupabaseServer(
   try {
     const resp = await fetch(delUrl.toString(), {
       method: "DELETE",
-      headers: {
-        apikey: cfg.serviceRoleKey,
-        Authorization: `Bearer ${cfg.serviceRoleKey}`,
-      },
+      headers: buildSupabaseServerHeaders(cfg),
       signal: controller.signal,
     });
     if (!resp.ok) {
-      return { ok: false, error: `HTTP ${resp.status}` };
+      const errText = await resp.text().catch(() => "");
+      return { ok: false, error: formatSupabaseHttpError(resp.status, errText) };
     }
     if (resetAllUsers) {
       serverSupabaseKnownChunks.clear();
@@ -1645,10 +1683,7 @@ async function pullCommentsFromSupabaseServer(targetUserId: string): Promise<{
     url.searchParams.set("limit", "1");
     const resp = await fetch(url.toString(), {
       method: "GET",
-      headers: {
-        apikey: cfg.serviceRoleKey,
-        Authorization: `Bearer ${cfg.serviceRoleKey}`,
-      },
+      headers: buildSupabaseServerHeaders(cfg),
       signal: controller.signal,
     });
     if (!resp.ok) return { ok: false, comments: [] };
@@ -1687,12 +1722,10 @@ async function saveCommentsToSupabaseServer(
     const nowIso = new Date().toISOString();
     const resp = await fetch(`${cfg.url}/rest/v1/user_states?on_conflict=user_id,state_key`, {
       method: "POST",
-      headers: {
+      headers: buildSupabaseServerHeaders(cfg, {
         "Content-Type": "application/json",
-        apikey: cfg.serviceRoleKey,
-        Authorization: `Bearer ${cfg.serviceRoleKey}`,
         Prefer: "resolution=merge-duplicates,return=minimal",
-      },
+      }),
       body: JSON.stringify([
         {
           user_id: targetUserId,
@@ -5681,13 +5714,15 @@ async function startServer() {
       };
 
       userWorkspaceBackups.set(requestedUid, record);
-      persistUserPartitionsToDisk(
-        record,
-        partitionSyncRes.partMap,
-        partitionSyncRes.hashes,
-        partitionSyncRes.changedPartitions,
-        partitionSyncRes.deletedPartitions
-      );
+      setImmediate(() => {
+        persistUserPartitionsToDisk(
+          record,
+          partitionSyncRes.partMap,
+          partitionSyncRes.hashes,
+          partitionSyncRes.changedPartitions,
+          partitionSyncRes.deletedPartitions
+        );
+      });
       schedulePersistUserBackups();
 
       const isQuotaFailover = Boolean(body.isQuotaFailover);
@@ -5705,25 +5740,30 @@ async function startServer() {
         lastBackupFailoverAtIso = record.updatedAtIso;
       }
 
-      await hydrateBackupDbConfigFromFirestore(verified.idToken);
+      // Non-blocking legacy config hydration so Neon & Supabase writes start immediately
+      void hydrateBackupDbConfigFromFirestore(verified.idToken).catch(() => {});
 
-      // Automatic Primary Cloud Mirror: Neon PostgreSQL + Supabase (run in parallel)
-      // If either database missed a previous sync, send ALL partitions to catch it up automatically.
+      // Automatic Primary Cloud Mirror: Neon PostgreSQL + Supabase (run in parallel, delta-only after initial catch-up)
       const sbServerReady = isSupabaseServerConfigured();
       const neonServerReady = isNeonConfigured();
       const mirrorParts = Array.from(partitionSyncRes.partMap.values());
+      const changedParts = partitionSyncRes.changedPartitions || [];
       const mirrorDeletes = Array.from(partitionSyncRes.deletedPartitions || [])
         .map((d) => (typeof d === "string" ? d : d?.partitionId || ""))
         .filter(Boolean);
-      const neonNeedsFullCatchup =
-        Boolean(body.forceFullMirror) || !serverUserNeonFullSynced.get(requestedUid);
-      const neonPartsToSend = neonNeedsFullCatchup
-        ? mirrorParts
-        : partitionSyncRes.changedPartitions.length > 0
-          ? partitionSyncRes.changedPartitions
-          : mirrorParts;
+      const forceFull = Boolean(body.forceFullMirror);
+      const neonNeedsFullCatchup = forceFull || !serverUserNeonFullSynced.get(requestedUid);
+      const supabaseNeedsFullCatchup = forceFull || !serverUserSupabaseFullSynced.get(requestedUid);
 
-      const neonMirrorTask = neonServerReady
+      const neonPartsToSend = neonNeedsFullCatchup ? mirrorParts : changedParts;
+      const supabasePartsToSend = supabaseNeedsFullCatchup ? mirrorParts : changedParts;
+
+      const neonShouldWrite =
+        neonServerReady && (neonPartsToSend.length > 0 || mirrorDeletes.length > 0);
+      const supabaseShouldWrite =
+        sbServerReady && (supabasePartsToSend.length > 0 || mirrorDeletes.length > 0);
+
+      const neonMirrorTask = neonShouldWrite
         ? syncPartitionsToNeon(
             requestedUid,
             neonPartsToSend
@@ -5745,24 +5785,24 @@ async function startServer() {
             }
           )
         : Promise.resolve({
-            ok: false,
+            ok: neonServerReady && !neonNeedsFullCatchup,
             syncedCount: 0,
             projectedRows: 0,
             error: undefined as string | undefined,
           });
 
-      const supabaseMirrorTask = sbServerReady
+      const supabaseMirrorTask = supabaseShouldWrite
         ? pushPartitionsToSupabaseServer(
             requestedUid,
-            mirrorParts,
+            supabasePartsToSend,
             mirrorDeletes,
             {
               reason: failoverReasonLabel || "server_auto_sync",
-              timeoutMs: 9000,
+              timeoutMs: 12000,
             }
           )
         : Promise.resolve({
-            ok: false,
+            ok: sbServerReady && !supabaseNeedsFullCatchup,
             syncedCount: 0,
             error: undefined as string | undefined,
           });
@@ -5772,10 +5812,10 @@ async function startServer() {
         supabaseMirrorTask,
       ]);
 
-      if (neonServerReady) {
+      if (neonShouldWrite) {
         serverUserNeonFullSynced.set(requestedUid, Boolean(neonMirrorRes.ok));
       }
-      if (sbServerReady) {
+      if (supabaseShouldWrite) {
         serverUserSupabaseFullSynced.set(requestedUid, Boolean(supabaseMirrorRes.ok));
       }
 
@@ -5881,7 +5921,7 @@ async function startServer() {
           ? verified.email
           : found?.email || normalizeEmail(req.query.email);
 
-      await hydrateBackupDbConfigFromFirestore(verified.idToken);
+      void hydrateBackupDbConfigFromFirestore(verified.idToken).catch(() => {});
 
       // Harmonized auto-pull across Neon Console & Supabase with NON-DESTRUCTIVE per-partition newest merge
       const neonReady = isNeonConfigured();
@@ -6172,12 +6212,10 @@ async function startServer() {
       try {
         const resp = await fetch(`${cfg.url}/rest/v1/user_states?on_conflict=user_id,state_key`, {
           method: "POST",
-          headers: {
+          headers: buildSupabaseServerHeaders(cfg, {
             "Content-Type": "application/json",
-            apikey: cfg.serviceRoleKey,
-            Authorization: `Bearer ${cfg.serviceRoleKey}`,
             Prefer: "resolution=merge-duplicates,return=minimal",
-          },
+          }),
           body: JSON.stringify(rows),
           signal: controller.signal,
         });
@@ -7276,8 +7314,17 @@ async function startServer() {
           }),
     ]);
 
-    if (neonReady) serverUserNeonFullSynced.set(authUser.uid, Boolean(result.ok));
-    if (sbReady) serverUserSupabaseFullSynced.set(authUser.uid, Boolean(sbRes.ok));
+    const isFullSyncRequest = Boolean(req.body?.forceFullMirror || req.body?.isFullSnapshot);
+    if (neonReady && result.ok && isFullSyncRequest) {
+      serverUserNeonFullSynced.set(authUser.uid, true);
+    } else if (neonReady && !result.ok) {
+      serverUserNeonFullSynced.set(authUser.uid, false);
+    }
+    if (sbReady && sbRes.ok && isFullSyncRequest) {
+      serverUserSupabaseFullSynced.set(authUser.uid, true);
+    } else if (sbReady && !sbRes.ok) {
+      serverUserSupabaseFullSynced.set(authUser.uid, false);
+    }
 
     const anyOk = Boolean(result.ok || sbRes.ok);
     res.status(anyOk ? 200 : 400).json({

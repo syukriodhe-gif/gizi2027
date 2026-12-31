@@ -102,6 +102,82 @@ let lastNeonMirrorOk: boolean | null = null;
 let lastNeonMirrorError = "";
 let lastNeonMirrorCount = 0;
 
+// In-memory caches to avoid redundant per-save SELECT/INSERT roundtrips to Neon
+const ensuredNeonUsersCache = new Map<string, string>();
+const userSppgProfileCache = new Map<string, { id: string; idSppg: string }>();
+
+async function batchUpsertRows(
+  sql: ReturnType<typeof getSqlClient>,
+  opts: {
+    table: string;
+    columns: string[];
+    casts?: Record<number, string>;
+    conflictTarget: string;
+    updateColumns: string[];
+    rows: Array<{ key: string; values: unknown[] }>;
+    maxRowsPerBatch?: number;
+    maxBytesPerBatch?: number;
+  }
+): Promise<number> {
+  if (opts.rows.length === 0) return 0;
+  // Deduplicate by primary key (keep last) so Postgres ON CONFLICT never hits a row twice in one batch
+  const deduped = new Map<string, unknown[]>();
+  for (const r of opts.rows) {
+    deduped.set(r.key, r.values);
+  }
+  const uniqueRows = Array.from(deduped.values());
+  const maxRows = opts.maxRowsPerBatch ?? 40;
+  const maxBytes = opts.maxBytesPerBatch ?? 2_000_000;
+  const colCount = opts.columns.length;
+  const colList = opts.columns.join(", ");
+  const updateList = [
+    ...opts.updateColumns.map((c) => `${c} = EXCLUDED.${c}`),
+    "updated_at = now()",
+  ].join(", ");
+
+  const batches: unknown[][][] = [];
+  let curBatch: unknown[][] = [];
+  let curBytes = 0;
+
+  for (const rowVals of uniqueRows) {
+    let rowBytes = 64;
+    for (let i = 0; i < rowVals.length; i++) {
+      const v = rowVals[i];
+      if (typeof v === "string") rowBytes += v.length;
+      else rowBytes += 16;
+    }
+    if (curBatch.length > 0 && (curBatch.length >= maxRows || curBytes + rowBytes > maxBytes)) {
+      batches.push(curBatch);
+      curBatch = [];
+      curBytes = 0;
+    }
+    curBatch.push(rowVals);
+    curBytes += rowBytes;
+  }
+  if (curBatch.length > 0) batches.push(curBatch);
+
+  for (const batch of batches) {
+    const params: unknown[] = [];
+    const valueGroups: string[] = [];
+    let pIdx = 1;
+    for (const rowVals of batch) {
+      const placeholders: string[] = [];
+      for (let c = 0; c < colCount; c++) {
+        const cast = opts.casts?.[c] || "";
+        placeholders.push(`$${pIdx}${cast}`);
+        params.push(rowVals[c]);
+        pIdx += 1;
+      }
+      placeholders.push("now()");
+      valueGroups.push(`(${placeholders.join(",")})`);
+    }
+    const stmt = `INSERT INTO ${opts.table} (${colList}, updated_at) VALUES ${valueGroups.join(",")} ON CONFLICT (${opts.conflictTarget}) DO UPDATE SET ${updateList}`;
+    await withNeonRetry(() => sql.query(stmt, params));
+  }
+
+  return uniqueRows.length;
+}
+
 const NEON_ENV_CANDIDATES = [
   "DATABASE_URL",
   "POSTGRES_URL",
@@ -943,10 +1019,18 @@ export async function ensureNeonUser(params: {
   email?: string;
   displayName?: string;
   role?: "USER" | "ADMIN";
+  force?: boolean;
 }): Promise<void> {
   if (!isNeonConfigured() || !SAFE_ID_PATTERN.test(params.userId)) return;
-  const sql = getSqlClient();
+  const safeEmail = String(params.email || "").slice(0, 256);
+  const safeName = String(params.displayName || "").slice(0, 160);
   const safeRole = params.role === "ADMIN" ? "ADMIN" : "USER";
+  const url = getNeonDatabaseUrl() || "";
+  const fingerprint = `${url}|${safeEmail}|${safeName}|${safeRole}`;
+  if (!params.force && ensuredNeonUsersCache.get(params.userId) === fingerprint) {
+    return;
+  }
+  const sql = getSqlClient();
   await withNeonRetry(() =>
     sql.query(
       `INSERT INTO users (id, email, display_name, role, created_at, updated_at)
@@ -956,14 +1040,10 @@ export async function ensureNeonUser(params: {
          display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE users.display_name END,
          role = EXCLUDED.role,
          updated_at = now()`,
-      [
-        params.userId,
-        String(params.email || "").slice(0, 256),
-        String(params.displayName || "").slice(0, 160),
-        safeRole,
-      ]
+      [params.userId, safeEmail, safeName, safeRole]
     )
   );
+  ensuredNeonUsersCache.set(params.userId, fingerprint);
 }
 
 /**
@@ -978,21 +1058,29 @@ async function projectPartitionsToRelationalTables(
   fallbackNamaSppg?: string
 ): Promise<{ projectedRows: number; sppgProfileId: string | null }> {
   let projectedRows = 0;
-  let sppgProfileId: string | null = null;
-  let idSppgGlobal = "";
+  const cachedSppg = userSppgProfileCache.get(userId);
+  let sppgProfileId: string | null = cachedSppg?.id || null;
+  let idSppgGlobal = cachedSppg?.idSppg || "";
+  const url = getNeonDatabaseUrl() || "";
+  const hasSppgPartition = partitions.some(
+    (p) => p.panel === "sppg" && p.partitionId === "panel_sppg"
+  );
 
-  // Check if user already has a sppg_profiles row so child FK links work even on partial saves
-  try {
-    const existingSppg = (await sql.query(
-      `SELECT id, id_sppg FROM sppg_profiles WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
-      [userId]
-    )) as Array<{ id: string; id_sppg: string }>;
-    if (existingSppg[0]?.id) {
-      sppgProfileId = existingSppg[0].id;
-      idSppgGlobal = existingSppg[0].id_sppg || "";
+  // Only query existing sppg_profiles if not cached and not being upserted right now
+  if (!sppgProfileId && !hasSppgPartition) {
+    try {
+      const existingSppg = (await sql.query(
+        `SELECT id, id_sppg FROM sppg_profiles WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+        [userId]
+      )) as Array<{ id: string; id_sppg: string }>;
+      if (existingSppg[0]?.id) {
+        sppgProfileId = existingSppg[0].id;
+        idSppgGlobal = existingSppg[0].id_sppg || "";
+        userSppgProfileCache.set(userId, { id: sppgProfileId, idSppg: idSppgGlobal });
+      }
+    } catch {
+      // Table may not exist yet or transient error; continue safely
     }
-  } catch {
-    // Table may not exist yet or query transient; continue safely
   }
 
   // Pass 1: Ensure SPPG profile is upserted first so FK reference exists for child tables
@@ -1004,11 +1092,8 @@ async function projectPartitionsToRelationalTables(
       string,
       any
     >;
-    const namaLembaga = clampStr(
-      profile.namaLembaga || fallbackNamaSppg || "SPPG",
-      240,
-      "SPPG"
-    ).trim() || "SPPG";
+    const namaLembaga =
+      clampStr(profile.namaLembaga || fallbackNamaSppg || "SPPG", 240, "SPPG").trim() || "SPPG";
     const rowId = makeSafeId("sppg", [userId]);
     const idSppg = clampStr(profile.idSPPG || "", 120);
     const paperSize = obj.paperSize === "F4" ? "F4" : "A4";
@@ -1016,69 +1101,74 @@ async function projectPartitionsToRelationalTables(
       Array.isArray(profile.periodeDates) ? profile.periodeDates.slice(0, 62) : []
     );
     try {
-      await sql.query(
-        `INSERT INTO sppg_profiles (
-          id, user_id, id_sppg, nama_lembaga, alamat, kab_kota, provinsi, no_hp_sppi,
-          nama_kepala, nama_ahli_gizi, nama_yayasan, ketua_yayasan, nama_akuntan,
-          nama_chef, nama_asisten_lapangan, tahun_anggaran, awal_periode_berikutnya,
-          periode_dates, kop_line1, kop_line2, paper_size, onboarding_completed, is_locked, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, $5, $6, $7, $8,
-          $9, $10, $11, $12, $13,
-          $14, $15, $16, $17,
-          $18::jsonb, $19, $20, $21, $22, $23, now()
+      await withNeonRetry(() =>
+        sql.query(
+          `INSERT INTO sppg_profiles (
+            id, user_id, id_sppg, nama_lembaga, alamat, kab_kota, provinsi, no_hp_sppi,
+            nama_kepala, nama_ahli_gizi, nama_yayasan, ketua_yayasan, nama_akuntan,
+            nama_chef, nama_asisten_lapangan, tahun_anggaran, awal_periode_berikutnya,
+            periode_dates, kop_line1, kop_line2, paper_size, onboarding_completed, is_locked, updated_at
+          ) VALUES (
+            $1, $2, $3, $4, $5, $6, $7, $8,
+            $9, $10, $11, $12, $13,
+            $14, $15, $16, $17,
+            $18::jsonb, $19, $20, $21, $22, $23, now()
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            id_sppg = EXCLUDED.id_sppg,
+            nama_lembaga = EXCLUDED.nama_lembaga,
+            alamat = EXCLUDED.alamat,
+            kab_kota = EXCLUDED.kab_kota,
+            provinsi = EXCLUDED.provinsi,
+            no_hp_sppi = EXCLUDED.no_hp_sppi,
+            nama_kepala = EXCLUDED.nama_kepala,
+            nama_ahli_gizi = EXCLUDED.nama_ahli_gizi,
+            nama_yayasan = EXCLUDED.nama_yayasan,
+            ketua_yayasan = EXCLUDED.ketua_yayasan,
+            nama_akuntan = EXCLUDED.nama_akuntan,
+            nama_chef = EXCLUDED.nama_chef,
+            nama_asisten_lapangan = EXCLUDED.nama_asisten_lapangan,
+            tahun_anggaran = EXCLUDED.tahun_anggaran,
+            awal_periode_berikutnya = EXCLUDED.awal_periode_berikutnya,
+            periode_dates = EXCLUDED.periode_dates,
+            kop_line1 = EXCLUDED.kop_line1,
+            kop_line2 = EXCLUDED.kop_line2,
+            paper_size = EXCLUDED.paper_size,
+            onboarding_completed = EXCLUDED.onboarding_completed,
+            is_locked = EXCLUDED.is_locked,
+            updated_at = now()`,
+          [
+            rowId,
+            userId,
+            idSppg,
+            namaLembaga,
+            clampStr(profile.alamat, 500),
+            clampStr(profile.kabKota, 160),
+            clampStr(profile.provinsi, 160),
+            clampStr(profile.noHpSPPI, 64),
+            clampStr(profile.namaKepala, 200),
+            clampStr(profile.namaAhliGizi, 200),
+            clampStr(profile.namaYayasan, 200),
+            clampStr(profile.ketuaYayasan, 200),
+            clampStr(profile.namaAkuntan, 200),
+            clampStr(profile.namaChef, 200),
+            clampStr(profile.namaAsistenLapangan, 200),
+            clampStr(profile.tahunAnggaran, 32),
+            clampStr(profile.awalPeriodeBerikutnya, 32),
+            periodeDatesJson,
+            clampStr(obj.kopLine1, 200, "BADAN GIZI NASIONAL"),
+            clampStr(obj.kopLine2, 200, "SATUAN PELAYANAN PEMENUHAN GIZI"),
+            paperSize,
+            Boolean(profile.onboardingCompleted),
+            Boolean(profile.isLocked),
+          ]
         )
-        ON CONFLICT (id) DO UPDATE SET
-          id_sppg = EXCLUDED.id_sppg,
-          nama_lembaga = EXCLUDED.nama_lembaga,
-          alamat = EXCLUDED.alamat,
-          kab_kota = EXCLUDED.kab_kota,
-          provinsi = EXCLUDED.provinsi,
-          no_hp_sppi = EXCLUDED.no_hp_sppi,
-          nama_kepala = EXCLUDED.nama_kepala,
-          nama_ahli_gizi = EXCLUDED.nama_ahli_gizi,
-          nama_yayasan = EXCLUDED.nama_yayasan,
-          ketua_yayasan = EXCLUDED.ketua_yayasan,
-          nama_akuntan = EXCLUDED.nama_akuntan,
-          nama_chef = EXCLUDED.nama_chef,
-          nama_asisten_lapangan = EXCLUDED.nama_asisten_lapangan,
-          tahun_anggaran = EXCLUDED.tahun_anggaran,
-          awal_periode_berikutnya = EXCLUDED.awal_periode_berikutnya,
-          periode_dates = EXCLUDED.periode_dates,
-          kop_line1 = EXCLUDED.kop_line1,
-          kop_line2 = EXCLUDED.kop_line2,
-          paper_size = EXCLUDED.paper_size,
-          onboarding_completed = EXCLUDED.onboarding_completed,
-          is_locked = EXCLUDED.is_locked,
-          updated_at = now()`,
-        [
-          rowId,
-          userId,
-          idSppg,
-          namaLembaga,
-          clampStr(profile.alamat, 500),
-          clampStr(profile.kabKota, 160),
-          clampStr(profile.provinsi, 160),
-          clampStr(profile.noHpSPPI, 64),
-          clampStr(profile.namaKepala, 200),
-          clampStr(profile.namaAhliGizi, 200),
-          clampStr(profile.namaYayasan, 200),
-          clampStr(profile.ketuaYayasan, 200),
-          clampStr(profile.namaAkuntan, 200),
-          clampStr(profile.namaChef, 200),
-          clampStr(profile.namaAsistenLapangan, 200),
-          clampStr(profile.tahunAnggaran, 32),
-          clampStr(profile.awalPeriodeBerikutnya, 32),
-          periodeDatesJson,
-          clampStr(obj.kopLine1, 200, "BADAN GIZI NASIONAL"),
-          clampStr(obj.kopLine2, 200, "SATUAN PELAYANAN PEMENUHAN GIZI"),
-          paperSize,
-          Boolean(profile.onboardingCompleted),
-          Boolean(profile.isLocked),
-        ]
       );
       sppgProfileId = rowId;
       idSppgGlobal = idSppg;
+      if (url) {
+        userSppgProfileCache.set(userId, { id: rowId, idSppg });
+      }
       projectedRows += 1;
     } catch (err) {
       console.warn(
@@ -1088,554 +1178,816 @@ async function projectPartitionsToRelationalTables(
     }
   }
 
-  // Pass 2: Project each operational panel within a safe row budget
+  // Pass 2: Collect all relational rows in memory, then flush each table in batched multi-row SQL queries in parallel
+  const pmSekolahRows: Array<{ key: string; values: unknown[] }> = [];
+  const pmTigabRows: Array<{ key: string; values: unknown[] }> = [];
+  const pmDateRows: Array<{ key: string; values: unknown[] }> = [];
+  const menuRows: Array<{ key: string; values: unknown[] }> = [];
+  const giziRows: Array<{ key: string; values: unknown[] }> = [];
+  const fcRows: Array<{ key: string; values: unknown[] }> = [];
+  const poRows: Array<{ key: string; values: unknown[] }> = [];
+  const ikssRows: Array<{ key: string; values: unknown[] }> = [];
+  const sopRows: Array<{ key: string; values: unknown[] }> = [];
+  const arsipRows: Array<{ key: string; values: unknown[] }> = [];
+  let queuedCount = projectedRows;
+
   for (const part of partitions) {
-    if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+    if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
     const obj = safeParseObject(part.data);
     if (!obj) continue;
 
-    try {
-      // --- PENERIMA MANFAAT ---
-      if (part.panel === "penerima") {
-        if (part.partitionId === "panel_penerima_base") {
-          const sekolahList = Array.isArray(obj.sekolah) ? obj.sekolah : [];
-          for (const s of sekolahList) {
-            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-            if (!s || typeof s !== "object") continue;
-            const id = makeSafeId("pm_skl", [userId, s.id || s.namaSekolah]);
-            await sql.query(
-              `INSERT INTO penerima_manfaat (
-                id, user_id, sppg_profile_id, id_sppg, hari_ke, nama_unit, alamat_desa,
-                tipe_unit, kategori, porsi_besar, porsi_kecil, alergi_besar, updated_at
-              ) VALUES ($1,$2,$3,$4,1,$5,$6,'sekolah','sd_mi_slb',$7,$8,$9,now())
-              ON CONFLICT (id) DO UPDATE SET
-                sppg_profile_id = EXCLUDED.sppg_profile_id,
-                id_sppg = EXCLUDED.id_sppg,
-                nama_unit = EXCLUDED.nama_unit,
-                alamat_desa = EXCLUDED.alamat_desa,
-                porsi_besar = EXCLUDED.porsi_besar,
-                porsi_kecil = EXCLUDED.porsi_kecil,
-                alergi_besar = EXCLUDED.alergi_besar,
-                updated_at = now()`,
-              [
-                id,
-                userId,
-                sppgProfileId,
-                idSppgGlobal,
-                clampStr(s.namaSekolah || "Sekolah", 240, "Sekolah"),
-                clampStr(s.alamatDesa, 300),
-                toSafeInt(s.porsiBesar),
-                toSafeInt(s.porsiKecil),
-                toSafeInt(s.alergi),
-              ]
-            );
-            projectedRows += 1;
-          }
-          const tigabList = Array.isArray(obj.tigab) ? obj.tigab : [];
-          for (const t of tigabList) {
-            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-            if (!t || typeof t !== "object") continue;
-            const id = makeSafeId("pm_3b", [userId, t.id || t.namaDesa]);
-            await sql.query(
-              `INSERT INTO penerima_manfaat (
-                id, user_id, sppg_profile_id, id_sppg, hari_ke, nama_unit, alamat_desa,
-                tipe_unit, kategori, bumil, busui, balita, mp_asi, alergi_kecil, updated_at
-              ) VALUES ($1,$2,$3,$4,1,$5,$5,'tiga_b','posyandu_3b',$6,$7,$8,$9,$10,now())
-              ON CONFLICT (id) DO UPDATE SET
-                sppg_profile_id = EXCLUDED.sppg_profile_id,
-                id_sppg = EXCLUDED.id_sppg,
-                nama_unit = EXCLUDED.nama_unit,
-                bumil = EXCLUDED.bumil,
-                busui = EXCLUDED.busui,
-                balita = EXCLUDED.balita,
-                mp_asi = EXCLUDED.mp_asi,
-                alergi_kecil = EXCLUDED.alergi_kecil,
-                updated_at = now()`,
-              [
-                id,
-                userId,
-                sppgProfileId,
-                idSppgGlobal,
-                clampStr(t.namaDesa || "Posyandu 3B", 240, "Posyandu 3B"),
-                toSafeInt(t.bumil),
-                toSafeInt(t.busui),
-                toSafeInt(t.balita),
-                toSafeInt(t.mpAsi),
-                toSafeInt(t.alergi),
-              ]
-            );
-            projectedRows += 1;
-          }
-        } else if (part.kind === "panel_date") {
-          const dayObj = (obj.activeDay || obj.poolDay) as Record<string, any> | undefined;
-          const uraian = dayObj && Array.isArray(dayObj.uraian) ? dayObj.uraian : [];
-          const tanggal = toIsoDateOrNull(part.dateKey || dayObj?.tanggal);
-          const hariKe = Math.max(1, toSafeInt(dayObj?.hariKe, 1, 1, 366));
-          for (const u of uraian) {
-            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-            if (!u || typeof u !== "object") continue;
-            const tipeUnit = ALLOWED_PM_UNIT.has(String(u.tipeUnit)) ? String(u.tipeUnit) : "sekolah";
-            const kategori = ALLOWED_PM_KAT.has(String(u.kategori)) ? String(u.kategori) : "sd_mi_slb";
-            const id = makeSafeId("pm_d", [userId, tanggal || `h${hariKe}`, u.id || u.nama]);
-            await sql.query(
-              `INSERT INTO penerima_manfaat (
-                id, user_id, sppg_profile_id, id_sppg, hari_ke, tanggal, nama_unit,
-                tipe_unit, kategori, balita_target_id, porsi_besar, porsi_kecil,
-                bumil, busui, alergi_besar, alergi_kecil, sampel_besar, sampel_kecil, updated_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
-              ON CONFLICT (id) DO UPDATE SET
-                sppg_profile_id = EXCLUDED.sppg_profile_id,
-                hari_ke = EXCLUDED.hari_ke,
-                tanggal = EXCLUDED.tanggal,
-                nama_unit = EXCLUDED.nama_unit,
-                tipe_unit = EXCLUDED.tipe_unit,
-                kategori = EXCLUDED.kategori,
-                balita_target_id = EXCLUDED.balita_target_id,
-                porsi_besar = EXCLUDED.porsi_besar,
-                porsi_kecil = EXCLUDED.porsi_kecil,
-                bumil = EXCLUDED.bumil,
-                busui = EXCLUDED.busui,
-                alergi_besar = EXCLUDED.alergi_besar,
-                alergi_kecil = EXCLUDED.alergi_kecil,
-                sampel_besar = EXCLUDED.sampel_besar,
-                sampel_kecil = EXCLUDED.sampel_kecil,
-                updated_at = now()`,
-              [
-                id,
-                userId,
-                sppgProfileId,
-                idSppgGlobal,
-                hariKe,
-                tanggal,
-                clampStr(u.nama || "Unit Sasaran", 240, "Unit Sasaran"),
-                tipeUnit,
-                kategori,
-                clampStr(u.balitaTargetId, 64),
-                toSafeInt(u.porsiBesar),
-                toSafeInt(u.porsiKecil),
-                toSafeInt(u.bumil),
-                toSafeInt(u.busui),
-                toSafeInt(u.alergiBesar),
-                toSafeInt(u.alergiKecil),
-                toSafeInt(u.sampelBesar),
-                toSafeInt(u.sampelKecil),
-              ]
-            );
-            projectedRows += 1;
-          }
-        }
-      }
-
-      // --- MASTER MENU ---
-      if (part.panel === "menu" && part.kind === "panel_date") {
-        const byPlanId = (obj.byPlanId && typeof obj.byPlanId === "object" ? obj.byPlanId : {}) as Record<
-          string,
-          any
-        >;
-        const tanggal = toIsoDateOrNull(part.dateKey);
-        for (const [planId, entry] of Object.entries(byPlanId)) {
-          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-          if (!entry || typeof entry !== "object") continue;
-          const dayData = (entry.dayByDate || entry.dayAtIndex?.day) as Record<string, any> | undefined;
-          if (!dayData || typeof dayData !== "object") continue;
-          const hariKe = Math.max(1, toSafeInt(entry.dayAtIndex?.idx !== undefined ? Number(entry.dayAtIndex.idx) + 1 : dayData.hariKe, 1, 1, 366));
-          const namaMenu = clampStr(dayData.namaMenu || "", 260).trim();
-          const hasContent =
-            namaMenu ||
-            dayData.karbohidrat ||
-            dayData.laukHewani ||
-            dayData.laukNabati ||
-            dayData.sayur ||
-            dayData.buah ||
-            dayData.susu;
-          if (!hasContent) continue;
-          const dietType = ALLOWED_DIET_TYPES.has(String(dayData.dietType))
-            ? String(dayData.dietType)
-            : "Standar";
-          const sasaranIds = Array.isArray(entry.sasaranIds)
-            ? entry.sasaranIds.join(",")
-            : "";
-          const id = makeSafeId("mn", [userId, planId, tanggal || `h${hariKe}`]);
-          await sql.query(
-            `INSERT INTO master_menu (
-              id, user_id, sppg_profile_id, plan_id, plan_title, diet_type, sasaran_ids,
-              hari_ke, tanggal, nama_menu, karbohidrat, lauk_hewani, lauk_nabati,
-              sayur, buah, susu, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now())
-            ON CONFLICT (id) DO UPDATE SET
-              sppg_profile_id = EXCLUDED.sppg_profile_id,
-              plan_title = EXCLUDED.plan_title,
-              diet_type = EXCLUDED.diet_type,
-              sasaran_ids = EXCLUDED.sasaran_ids,
-              hari_ke = EXCLUDED.hari_ke,
-              tanggal = EXCLUDED.tanggal,
-              nama_menu = EXCLUDED.nama_menu,
-              karbohidrat = EXCLUDED.karbohidrat,
-              lauk_hewani = EXCLUDED.lauk_hewani,
-              lauk_nabati = EXCLUDED.lauk_nabati,
-              sayur = EXCLUDED.sayur,
-              buah = EXCLUDED.buah,
-              susu = EXCLUDED.susu,
-              updated_at = now()`,
-            [
+    // --- PENERIMA MANFAAT ---
+    if (part.panel === "penerima") {
+      if (part.partitionId === "panel_penerima_base") {
+        const sekolahList = Array.isArray(obj.sekolah) ? obj.sekolah : [];
+        for (const s of sekolahList) {
+          if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!s || typeof s !== "object") continue;
+          const id = makeSafeId("pm_skl", [userId, s.id || s.namaSekolah]);
+          pmSekolahRows.push({
+            key: id,
+            values: [
               id,
               userId,
               sppgProfileId,
-              clampStr(planId, 80, "default"),
-              clampStr(dayData.planTitle || planId, 160, "Menu Utama"),
-              dietType,
-              clampStr(sasaranIds, 400),
+              idSppgGlobal,
+              1,
+              clampStr(s.namaSekolah || "Sekolah", 240, "Sekolah"),
+              clampStr(s.alamatDesa, 300),
+              "sekolah",
+              "sd_mi_slb",
+              toSafeInt(s.porsiBesar),
+              toSafeInt(s.porsiKecil),
+              toSafeInt(s.alergi),
+            ],
+          });
+          queuedCount += 1;
+        }
+        const tigabList = Array.isArray(obj.tigab) ? obj.tigab : [];
+        for (const t of tigabList) {
+          if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!t || typeof t !== "object") continue;
+          const id = makeSafeId("pm_3b", [userId, t.id || t.namaDesa]);
+          const namaDesa = clampStr(t.namaDesa || "Posyandu 3B", 240, "Posyandu 3B");
+          pmTigabRows.push({
+            key: id,
+            values: [
+              id,
+              userId,
+              sppgProfileId,
+              idSppgGlobal,
+              1,
+              namaDesa,
+              namaDesa,
+              "tiga_b",
+              "posyandu_3b",
+              toSafeInt(t.bumil),
+              toSafeInt(t.busui),
+              toSafeInt(t.balita),
+              toSafeInt(t.mpAsi),
+              toSafeInt(t.alergi),
+            ],
+          });
+          queuedCount += 1;
+        }
+      } else if (part.kind === "panel_date") {
+        const dayObj = (obj.activeDay || obj.poolDay) as Record<string, any> | undefined;
+        const uraian = dayObj && Array.isArray(dayObj.uraian) ? dayObj.uraian : [];
+        const tanggal = toIsoDateOrNull(part.dateKey || dayObj?.tanggal);
+        const hariKe = Math.max(1, toSafeInt(dayObj?.hariKe, 1, 1, 366));
+        for (const u of uraian) {
+          if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!u || typeof u !== "object") continue;
+          const tipeUnit = ALLOWED_PM_UNIT.has(String(u.tipeUnit)) ? String(u.tipeUnit) : "sekolah";
+          const kategori = ALLOWED_PM_KAT.has(String(u.kategori)) ? String(u.kategori) : "sd_mi_slb";
+          const id = makeSafeId("pm_d", [userId, tanggal || `h${hariKe}`, u.id || u.nama]);
+          pmDateRows.push({
+            key: id,
+            values: [
+              id,
+              userId,
+              sppgProfileId,
+              idSppgGlobal,
               hariKe,
               tanggal,
-              namaMenu || "(Tanpa Judul Menu)",
-              clampStr(dayData.karbohidrat, 240),
-              clampStr(dayData.laukHewani, 240),
-              clampStr(dayData.laukNabati, 240),
-              clampStr(dayData.sayur, 240),
-              clampStr(dayData.buah || dayData.buahSusu, 240),
-              clampStr(dayData.susu, 240),
-            ]
-          );
-          projectedRows += 1;
+              clampStr(u.nama || "Unit Sasaran", 240, "Unit Sasaran"),
+              tipeUnit,
+              kategori,
+              clampStr(u.balitaTargetId, 64),
+              toSafeInt(u.porsiBesar),
+              toSafeInt(u.porsiKecil),
+              toSafeInt(u.bumil),
+              toSafeInt(u.busui),
+              toSafeInt(u.alergiBesar),
+              toSafeInt(u.alergiKecil),
+              toSafeInt(u.sampelBesar),
+              toSafeInt(u.sampelKecil),
+            ],
+          });
+          queuedCount += 1;
         }
       }
+    }
 
-      // --- SANDBOX GIZI ---
-      if (part.panel === "gizi" && part.partitionId === "panel_gizi_base") {
-        const items = Array.isArray(obj.cekGiziItems) ? obj.cekGiziItems : [];
-        for (const item of items) {
-          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-          if (!item || typeof item !== "object") continue;
-          const id = makeSafeId("gz", [userId, item.id || item.namaMenu || item.tkpiId]);
-          await sql.query(
-            `INSERT INTO sandbox_gizi (
-              id, user_id, tipe_entri, nama_menu_resep, tkpi_id, nama_bahan,
-              berat_bb, harga_satuan, bdd, catatan, updated_at
-            ) VALUES ($1,$2,'koleksi_menu',$3,$4,$5,$6,$7,$8,$9,now())
-            ON CONFLICT (id) DO UPDATE SET
-              nama_menu_resep = EXCLUDED.nama_menu_resep,
-              tkpi_id = EXCLUDED.tkpi_id,
-              nama_bahan = EXCLUDED.nama_bahan,
-              berat_bb = EXCLUDED.berat_bb,
-              harga_satuan = EXCLUDED.harga_satuan,
-              bdd = EXCLUDED.bdd,
-              catatan = EXCLUDED.catatan,
-              updated_at = now()`,
-            [
-              id,
+    // --- MASTER MENU ---
+    if (part.panel === "menu" && part.kind === "panel_date") {
+      const byPlanId = (obj.byPlanId && typeof obj.byPlanId === "object" ? obj.byPlanId : {}) as Record<
+        string,
+        any
+      >;
+      const tanggal = toIsoDateOrNull(part.dateKey);
+      for (const [planId, entry] of Object.entries(byPlanId)) {
+        if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+        if (!entry || typeof entry !== "object") continue;
+        const dayData = (entry.dayByDate || entry.dayAtIndex?.day) as Record<string, any> | undefined;
+        if (!dayData || typeof dayData !== "object") continue;
+        const hariKe = Math.max(
+          1,
+          toSafeInt(entry.dayAtIndex?.idx !== undefined ? Number(entry.dayAtIndex.idx) + 1 : dayData.hariKe, 1, 1, 366)
+        );
+        const namaMenu = clampStr(dayData.namaMenu || "", 260).trim();
+        const hasContent =
+          namaMenu ||
+          dayData.karbohidrat ||
+          dayData.laukHewani ||
+          dayData.laukNabati ||
+          dayData.sayur ||
+          dayData.buah ||
+          dayData.susu;
+        if (!hasContent) continue;
+        const dietType = ALLOWED_DIET_TYPES.has(String(dayData.dietType))
+          ? String(dayData.dietType)
+          : "Standar";
+        const sasaranIds = Array.isArray(entry.sasaranIds) ? entry.sasaranIds.join(",") : "";
+        const id = makeSafeId("mn", [userId, planId, tanggal || `h${hariKe}`]);
+        menuRows.push({
+          key: id,
+          values: [
+            id,
+            userId,
+            sppgProfileId,
+            clampStr(planId, 80, "default"),
+            clampStr(dayData.planTitle || planId, 160, "Menu Utama"),
+            dietType,
+            clampStr(sasaranIds, 400),
+            hariKe,
+            tanggal,
+            namaMenu || "(Tanpa Judul Menu)",
+            clampStr(dayData.karbohidrat, 240),
+            clampStr(dayData.laukHewani, 240),
+            clampStr(dayData.laukNabati, 240),
+            clampStr(dayData.sayur, 240),
+            clampStr(dayData.buah || dayData.buahSusu, 240),
+            clampStr(dayData.susu, 240),
+          ],
+        });
+        queuedCount += 1;
+      }
+    }
+
+    // --- SANDBOX GIZI ---
+    if (part.panel === "gizi" && part.partitionId === "panel_gizi_base") {
+      const items = Array.isArray(obj.cekGiziItems) ? obj.cekGiziItems : [];
+      for (const item of items) {
+        if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+        if (!item || typeof item !== "object") continue;
+        const id = makeSafeId("gz", [userId, item.id || item.namaMenu || item.tkpiId]);
+        giziRows.push({
+          key: id,
+          values: [
+            id,
+            userId,
+            "koleksi_menu",
+            clampStr(item.namaMenu || "Menu Sandbox", 240, "Menu Sandbox"),
+            clampStr(item.tkpiId, 120),
+            clampStr(item.namaBahan || item.namaMenu || "Bahan", 240, "Bahan"),
+            toSafeNum(item.berat ?? item.beratBB, 0, 0, 100_000),
+            toSafeNum(item.hargaSatuan, 0, 0, 99_999_999),
+            toSafeNum(item.bdd, 100, 0, 100),
+            clampStr(item.urt || item.catatan, 240),
+          ],
+        });
+        queuedCount += 1;
+      }
+    }
+
+    // --- NILAI GIZI & FOOD COST ---
+    if (part.panel === "foodcost" && part.kind === "panel_date") {
+      const days = Array.isArray(obj.activeDays)
+        ? obj.activeDays
+        : Array.isArray(obj.poolDays)
+        ? obj.poolDays
+        : [];
+      const tanggal = toIsoDateOrNull(part.dateKey);
+      for (const fc of days) {
+        if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+        if (!fc || typeof fc !== "object") continue;
+        const jenisMenu = ALLOWED_FC_TYPES.has(String(fc.jenisMenu)) ? String(fc.jenisMenu) : "Basah";
+        const hariKe = Math.max(1, toSafeInt(fc.hariKe, 1, 1, 366));
+        const groups: Array<{ porsi: "besar" | "kecil"; label: string; arr: any[] }> = [
+          {
+            porsi: "besar",
+            label: "Porsi Besar",
+            arr: Array.isArray(fc.porsiBesarBahan) ? fc.porsiBesarBahan : [],
+          },
+          {
+            porsi: "kecil",
+            label: "Porsi Kecil",
+            arr: Array.isArray(fc.porsiKecilBahan) ? fc.porsiKecilBahan : [],
+          },
+        ];
+        for (const g of groups) {
+          for (const b of g.arr) {
+            if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+            if (!b || typeof b !== "object") continue;
+            const namaBahan = clampStr(b.namaBahan || b.nama || "", 240).trim();
+            if (!namaBahan && !b.tkpiId) continue;
+            const formula = ALLOWED_FC_FORMULAS.has(String(b.formula)) ? String(b.formula) : "kg";
+            const id = makeSafeId("fc", [
               userId,
-              clampStr(item.namaMenu || "Menu Sandbox", 240, "Menu Sandbox"),
-              clampStr(item.tkpiId, 120),
-              clampStr(item.namaBahan || item.namaMenu || "Bahan", 240, "Bahan"),
-              toSafeNum(item.berat ?? item.beratBB, 0, 0, 100_000),
-              toSafeNum(item.hargaSatuan, 0, 0, 99_999_999),
-              toSafeNum(item.bdd, 100, 0, 100),
-              clampStr(item.urt || item.catatan, 240),
-            ]
-          );
-          projectedRows += 1;
-        }
-      }
-
-      // --- NILAI GIZI & FOOD COST ---
-      if (part.panel === "foodcost" && part.kind === "panel_date") {
-        const days = Array.isArray(obj.activeDays)
-          ? obj.activeDays
-          : Array.isArray(obj.poolDays)
-          ? obj.poolDays
-          : [];
-        const tanggal = toIsoDateOrNull(part.dateKey);
-        for (const fc of days) {
-          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-          if (!fc || typeof fc !== "object") continue;
-          const jenisMenu = ALLOWED_FC_TYPES.has(String(fc.jenisMenu))
-            ? String(fc.jenisMenu)
-            : "Basah";
-          const hariKe = Math.max(1, toSafeInt(fc.hariKe, 1, 1, 366));
-          const groups: Array<{ porsi: "besar" | "kecil"; label: string; arr: any[] }> = [
-            {
-              porsi: "besar",
-              label: "Porsi Besar",
-              arr: Array.isArray(fc.porsiBesarBahan) ? fc.porsiBesarBahan : [],
-            },
-            {
-              porsi: "kecil",
-              label: "Porsi Kecil",
-              arr: Array.isArray(fc.porsiKecilBahan) ? fc.porsiKecilBahan : [],
-            },
-          ];
-          for (const g of groups) {
-            for (const b of g.arr) {
-              if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-              if (!b || typeof b !== "object") continue;
-              const namaBahan = clampStr(b.namaBahan || b.nama || "", 240).trim();
-              if (!namaBahan && !b.tkpiId) continue;
-              const formula = ALLOWED_FC_FORMULAS.has(String(b.formula))
-                ? String(b.formula)
-                : "kg";
-              const id = makeSafeId("fc", [
-                userId,
-                tanggal || `h${hariKe}`,
-                jenisMenu,
-                g.porsi,
-                b.id || b.tkpiId || namaBahan,
-              ]);
-              await sql.query(
-                `INSERT INTO nilai_gizi_food_cost (
-                  id, user_id, sppg_profile_id, hari_ke, tanggal, jenis_menu, kategori_label,
-                  porsi_tipe, nama_menu, tkpi_id, nama_bahan, berat_bb, satuan_po,
-                  harga_satuan, formula, bdd, buffer_pct, bumbu_pct, updated_at
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,now())
-                ON CONFLICT (id) DO UPDATE SET
-                  sppg_profile_id = EXCLUDED.sppg_profile_id,
-                  hari_ke = EXCLUDED.hari_ke,
-                  tanggal = EXCLUDED.tanggal,
-                  nama_menu = EXCLUDED.nama_menu,
-                  tkpi_id = EXCLUDED.tkpi_id,
-                  nama_bahan = EXCLUDED.nama_bahan,
-                  berat_bb = EXCLUDED.berat_bb,
-                  satuan_po = EXCLUDED.satuan_po,
-                  harga_satuan = EXCLUDED.harga_satuan,
-                  formula = EXCLUDED.formula,
-                  bdd = EXCLUDED.bdd,
-                  buffer_pct = EXCLUDED.buffer_pct,
-                  bumbu_pct = EXCLUDED.bumbu_pct,
-                  updated_at = now()`,
-                [
-                  id,
-                  userId,
-                  sppgProfileId,
-                  hariKe,
-                  tanggal,
-                  jenisMenu,
-                  g.label,
-                  g.porsi,
-                  clampStr(fc.namaMenu, 240),
-                  clampStr(b.tkpiId, 120),
-                  namaBahan || "Bahan",
-                  toSafeNum(b.beratBB ?? b.berat ?? b.gram, 0, 0, 100_000),
-                  clampStr(b.satuan || "KG", 32, "KG"),
-                  toSafeNum(b.hargaSatuan, 0, 0, 99_999_999),
-                  formula,
-                  toSafeNum(b.bdd, 100, 0, 100),
-                  toSafeNum(fc.bufferPct, 2.5, 0, 100),
-                  toSafeNum(fc.bumbuPct, 10, 0, 100),
-                ]
-              );
-              projectedRows += 1;
-            }
-          }
-        }
-      }
-
-      // --- PO BAHAN & NOTA LOGISTIK ---
-      if (part.panel === "nota") {
-        const mapObj = (obj.savedItemsByKey || obj.unmappedSavedItemsByKey || {}) as Record<
-          string,
-          any[]
-        >;
-        const tanggalPo =
-          toIsoDateOrNull(part.dateKey) || new Date().toISOString().slice(0, 10);
-        for (const [sheetKey, rows] of Object.entries(mapObj)) {
-          if (!Array.isArray(rows)) continue;
-          for (let idx = 0; idx < rows.length; idx++) {
-            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-            const r = rows[idx];
-            if (!r || typeof r !== "object") continue;
-            const namaBahan = clampStr(r.namaBahan || r.nama || r.uraian || "", 240).trim();
-            if (!namaBahan) continue;
-            const jumlah = toSafeNum(r.jumlah ?? r.qty ?? r.kebutuhan, 0, 0, 1_000_000);
-            const hargaSatuan = toSafeNum(r.hargaSatuan ?? r.harga, 0, 0, 99_999_999);
-            const totalHarga = toSafeNum(r.totalHarga ?? jumlah * hargaSatuan, 0, 0, 999_999_999);
-            const id = makeSafeId("po", [userId, sheetKey, r.id || idx]);
-            await sql.query(
-              `INSERT INTO po_bahan (
-                id, user_id, sppg_profile_id, nomor_po, tanggal_po, nama_sheet,
-                nama_pemasok, kontak_pemasok, kategori_bahan, nama_bahan, jumlah,
-                satuan, harga_satuan, total_harga, status_po, keterangan, updated_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft',$15,now())
-              ON CONFLICT (id) DO UPDATE SET
-                sppg_profile_id = EXCLUDED.sppg_profile_id,
-                tanggal_po = EXCLUDED.tanggal_po,
-                nama_pemasok = EXCLUDED.nama_pemasok,
-                nama_bahan = EXCLUDED.nama_bahan,
-                jumlah = EXCLUDED.jumlah,
-                satuan = EXCLUDED.satuan,
-                harga_satuan = EXCLUDED.harga_satuan,
-                total_harga = EXCLUDED.total_harga,
-                keterangan = EXCLUDED.keterangan,
-                updated_at = now()`,
-              [
+              tanggal || `h${hariKe}`,
+              jenisMenu,
+              g.porsi,
+              b.id || b.tkpiId || namaBahan,
+            ]);
+            fcRows.push({
+              key: id,
+              values: [
                 id,
                 userId,
                 sppgProfileId,
-                clampStr(r.nomorPo || `PO-${tanggalPo}`, 80),
-                tanggalPo,
-                clampStr(sheetKey, 160, "Nota Pesanan Harian"),
-                clampStr(r.namaPemasok || r.supplier, 200),
-                clampStr(r.kontakPemasok || r.kontak, 80),
-                clampStr(r.kategori || "Bahan Utama", 120, "Bahan Utama"),
-                namaBahan,
-                jumlah,
-                clampStr(r.satuan || "KG", 32, "KG"),
-                hargaSatuan,
-                totalHarga,
-                clampStr(r.keterangan || r.catatan, 300),
-              ]
-            );
-            projectedRows += 1;
+                hariKe,
+                tanggal,
+                jenisMenu,
+                g.label,
+                g.porsi,
+                clampStr(fc.namaMenu, 240),
+                clampStr(b.tkpiId, 120),
+                namaBahan || "Bahan",
+                toSafeNum(b.beratBB ?? b.berat ?? b.gram, 0, 0, 100_000),
+                clampStr(b.satuan || "KG", 32, "KG"),
+                toSafeNum(b.hargaSatuan, 0, 0, 99_999_999),
+                formula,
+                toSafeNum(b.bdd, 100, 0, 100),
+                toSafeNum(fc.bufferPct, 2.5, 0, 100),
+                toSafeNum(fc.bumbuPct, 10, 0, 100),
+              ],
+            });
+            queuedCount += 1;
           }
         }
       }
+    }
 
-      // --- MENU IKSS ---
-      if (part.panel === "ikss" && part.kind === "panel_date") {
-        const overrides = (obj.dayOverrides || {}) as Record<string, any>;
-        const posts = (obj.dailyPosts || {}) as Record<string, any>;
-        const keys = Array.from(new Set([...Object.keys(overrides), ...Object.keys(posts)]));
-        const tanggalDefault = toIsoDateOrNull(part.dateKey);
-        for (const k of keys) {
-          if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-          const ov = overrides[k] || {};
-          const po = posts[k] || {};
-          const [groupKeyRaw, dayPart] = k.split("__day_");
-          const hariKe = Math.max(1, toSafeInt(dayPart, 1, 1, 366));
-          const id = makeSafeId("ikss", [userId, k]);
-          const postedAt = po.postedAt && !Number.isNaN(Date.parse(po.postedAt)) ? po.postedAt : null;
-          await sql.query(
-            `INSERT INTO menu_ikss (
-              id, user_id, sppg_profile_id, group_key, hari_ke, tanggal,
-              nama_menu, jumlah_manfaat, energi_kkal, protein_g, lemak_g, kh_g, serat_g,
-              posted, posted_at, caption, updated_at
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,now())
-            ON CONFLICT (id) DO UPDATE SET
-              sppg_profile_id = EXCLUDED.sppg_profile_id,
-              tanggal = EXCLUDED.tanggal,
-              nama_menu = EXCLUDED.nama_menu,
-              jumlah_manfaat = EXCLUDED.jumlah_manfaat,
-              energi_kkal = EXCLUDED.energi_kkal,
-              protein_g = EXCLUDED.protein_g,
-              lemak_g = EXCLUDED.lemak_g,
-              kh_g = EXCLUDED.kh_g,
-              serat_g = EXCLUDED.serat_g,
-              posted = EXCLUDED.posted,
-              posted_at = EXCLUDED.posted_at,
-              caption = EXCLUDED.caption,
-              updated_at = now()`,
-            [
+    // --- PO BAHAN & NOTA LOGISTIK ---
+    if (part.panel === "nota") {
+      const mapObj = (obj.savedItemsByKey || obj.unmappedSavedItemsByKey || {}) as Record<string, any[]>;
+      const tanggalPo = toIsoDateOrNull(part.dateKey) || new Date().toISOString().slice(0, 10);
+      for (const [sheetKey, rows] of Object.entries(mapObj)) {
+        if (!Array.isArray(rows)) continue;
+        for (let idx = 0; idx < rows.length; idx++) {
+          if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          const r = rows[idx];
+          if (!r || typeof r !== "object") continue;
+          const namaBahan = clampStr(r.namaBahan || r.nama || r.uraian || "", 240).trim();
+          if (!namaBahan) continue;
+          const jumlah = toSafeNum(r.jumlah ?? r.qty ?? r.kebutuhan, 0, 0, 1_000_000);
+          const hargaSatuan = toSafeNum(r.hargaSatuan ?? r.harga, 0, 0, 99_999_999);
+          const totalHarga = toSafeNum(r.totalHarga ?? jumlah * hargaSatuan, 0, 0, 999_999_999);
+          const id = makeSafeId("po", [userId, sheetKey, r.id || idx]);
+          poRows.push({
+            key: id,
+            values: [
               id,
               userId,
               sppgProfileId,
-              clampStr(groupKeyRaw || "sd_besar", 100, "sd_besar"),
-              hariKe,
-              toIsoDateOrNull(ov.tanggal) || tanggalDefault,
-              clampStr(po.customMenuName || ov.namaMenu, 260),
-              toSafeInt(ov.jumlahManfaat),
-              toSafeNum(ov.energi, 0, 0, 20_000),
-              toSafeNum(ov.protein, 0, 0, 2_000),
-              toSafeNum(ov.lemak, 0, 0, 2_000),
-              toSafeNum(ov.kh, 0, 0, 5_000),
-              toSafeNum(ov.serat, 0, 0, 1_000),
-              Boolean(po.posted),
-              postedAt,
-              clampStr(po.caption, 500),
-            ]
-          );
-          projectedRows += 1;
+              clampStr(r.nomorPo || `PO-${tanggalPo}`, 80),
+              tanggalPo,
+              clampStr(sheetKey, 160, "Nota Pesanan Harian"),
+              clampStr(r.namaPemasok || r.supplier, 200),
+              clampStr(r.kontakPemasok || r.kontak, 80),
+              clampStr(r.kategori || "Bahan Utama", 120, "Bahan Utama"),
+              namaBahan,
+              jumlah,
+              clampStr(r.satuan || "KG", 32, "KG"),
+              hargaSatuan,
+              totalHarga,
+              "draft",
+              clampStr(r.keterangan || r.catatan, 300),
+            ],
+          });
+          queuedCount += 1;
         }
       }
+    }
 
-      // --- FORM SOP ---
-      if (part.panel === "sop" && part.kind === "panel_date") {
-        const mapKeyToSubTab: Array<[string, string]> = [
-          ["organoleptikByDate", "organoleptik"],
-          ["pemorsianByDate", "pemorsian"],
-          ["sampelByDate", "sampel"],
-          ["penyimpananByDate", "penyimpanan"],
-          ["suhuMasakByDate", "suhu_masak"],
-          ["pendinginanByDate", "pendinginan"],
-          ["suhuOmprengByDate", "suhu_ompreng"],
-        ];
-        const tanggal = toIsoDateOrNull(part.dateKey);
-        for (const [mapKey, subTab] of mapKeyToSubTab) {
-          if (!ALLOWED_SOP_SUBTABS.has(subTab)) continue;
-          const entries = obj[mapKey];
-          if (!entries || typeof entries !== "object") continue;
-          for (const [entryKey, val] of Object.entries(entries)) {
-            if (projectedRows >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
-            if (!val || typeof val !== "object") continue;
-            const rec = val as Record<string, any>;
-            const id = makeSafeId("sop", [userId, subTab, entryKey]);
-            await sql.query(
-              `INSERT INTO form_sop (
-                id, user_id, sppg_profile_id, sub_tab, tanggal, kelompok_sasaran,
-                nama_hidangan_menu, status_hasil, petugas, payload, updated_at
-              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,now())
-              ON CONFLICT (id) DO UPDATE SET
-                sppg_profile_id = EXCLUDED.sppg_profile_id,
-                tanggal = EXCLUDED.tanggal,
-                kelompok_sasaran = EXCLUDED.kelompok_sasaran,
-                nama_hidangan_menu = EXCLUDED.nama_hidangan_menu,
-                status_hasil = EXCLUDED.status_hasil,
-                petugas = EXCLUDED.petugas,
-                payload = EXCLUDED.payload,
-                updated_at = now()`,
-              [
-                id,
-                userId,
-                sppgProfileId,
-                subTab,
-                tanggal,
-                clampStr(rec.kelompokSasaranLabel, 200),
-                clampStr(rec.namaMakanan || rec.namaHidangan || rec.siklusMenu, 260),
-                clampStr(rec.kesimpulan || rec.kondisi || "OK", 60, "OK"),
-                clampStr(rec.namaPemeriksa || rec.namaPetugas || rec.petugas, 180),
-                JSON.stringify(rec).slice(0, 60_000),
-              ]
-            );
-            projectedRows += 1;
-          }
-        }
-      }
-
-      // --- ARSIP DOKUMEN ---
-      if (part.panel === "arsip" && part.kind === "panel_item" && part.partitionId.startsWith("arsip_d_")) {
-        const source = obj.source === "sop" ? "sop" : "ikss";
-        const id = makeSafeId("ars", [userId, obj.id || part.partitionId]);
-        await sql.query(
-          `INSERT INTO arsip_dokumen (
-            id, user_id, source, sub_type, title, periode_label, sasaran_summary,
-            is_auto_archive, payload, updated_at
-          ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,now())
-          ON CONFLICT (id) DO UPDATE SET
-            source = EXCLUDED.source,
-            sub_type = EXCLUDED.sub_type,
-            title = EXCLUDED.title,
-            periode_label = EXCLUDED.periode_label,
-            sasaran_summary = EXCLUDED.sasaran_summary,
-            is_auto_archive = EXCLUDED.is_auto_archive,
-            payload = EXCLUDED.payload,
-            updated_at = now()`,
-          [
+    // --- MENU IKSS ---
+    if (part.panel === "ikss" && part.kind === "panel_date") {
+      const overrides = (obj.dayOverrides || {}) as Record<string, any>;
+      const posts = (obj.dailyPosts || {}) as Record<string, any>;
+      const keys = Array.from(new Set([...Object.keys(overrides), ...Object.keys(posts)]));
+      const tanggalDefault = toIsoDateOrNull(part.dateKey);
+      for (const k of keys) {
+        if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+        const ov = overrides[k] || {};
+        const po = posts[k] || {};
+        const [groupKeyRaw, dayPart] = k.split("__day_");
+        const hariKe = Math.max(1, toSafeInt(dayPart, 1, 1, 366));
+        const id = makeSafeId("ikss", [userId, k]);
+        const postedAt = po.postedAt && !Number.isNaN(Date.parse(po.postedAt)) ? po.postedAt : null;
+        ikssRows.push({
+          key: id,
+          values: [
             id,
             userId,
-            source,
-            clampStr(obj.subType, 80),
-            clampStr(obj.title || "Arsip Dokumen", 260, "Arsip Dokumen"),
-            clampStr(obj.periodeLabel, 120),
-            clampStr(obj.sasaranSummary, 300),
-            Boolean(obj.isAutoArchive),
-            JSON.stringify(obj).slice(0, 120_000),
-          ]
-        );
-        projectedRows += 1;
+            sppgProfileId,
+            clampStr(groupKeyRaw || "sd_besar", 100, "sd_besar"),
+            hariKe,
+            toIsoDateOrNull(ov.tanggal) || tanggalDefault,
+            clampStr(po.customMenuName || ov.namaMenu, 260),
+            toSafeInt(ov.jumlahManfaat),
+            toSafeNum(ov.energi, 0, 0, 20_000),
+            toSafeNum(ov.protein, 0, 0, 2_000),
+            toSafeNum(ov.lemak, 0, 0, 2_000),
+            toSafeNum(ov.kh, 0, 0, 5_000),
+            toSafeNum(ov.serat, 0, 0, 1_000),
+            Boolean(po.posted),
+            postedAt,
+            clampStr(po.caption, 500),
+          ],
+        });
+        queuedCount += 1;
       }
-    } catch (err) {
-      console.warn(
-        `[Neon] Project ${part.panel} warning:`,
-        err instanceof Error ? err.message : String(err)
-      );
     }
+
+    // --- FORM SOP ---
+    if (part.panel === "sop" && part.kind === "panel_date") {
+      const mapKeyToSubTab: Array<[string, string]> = [
+        ["organoleptikByDate", "organoleptik"],
+        ["pemorsianByDate", "pemorsian"],
+        ["sampelByDate", "sampel"],
+        ["penyimpananByDate", "penyimpanan"],
+        ["suhuMasakByDate", "suhu_masak"],
+        ["pendinginanByDate", "pendinginan"],
+        ["suhuOmprengByDate", "suhu_ompreng"],
+      ];
+      const tanggal = toIsoDateOrNull(part.dateKey);
+      for (const [mapKey, subTab] of mapKeyToSubTab) {
+        if (!ALLOWED_SOP_SUBTABS.has(subTab)) continue;
+        const entries = obj[mapKey];
+        if (!entries || typeof entries !== "object") continue;
+        for (const [entryKey, val] of Object.entries(entries)) {
+          if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
+          if (!val || typeof val !== "object") continue;
+          const rec = val as Record<string, any>;
+          const id = makeSafeId("sop", [userId, subTab, entryKey]);
+          sopRows.push({
+            key: id,
+            values: [
+              id,
+              userId,
+              sppgProfileId,
+              subTab,
+              tanggal,
+              clampStr(rec.kelompokSasaranLabel, 200),
+              clampStr(rec.namaMakanan || rec.namaHidangan || rec.siklusMenu, 260),
+              clampStr(rec.kesimpulan || rec.kondisi || "OK", 60, "OK"),
+              clampStr(rec.namaPemeriksa || rec.namaPetugas || rec.petugas, 180),
+              JSON.stringify(rec).slice(0, 60_000),
+            ],
+          });
+          queuedCount += 1;
+        }
+      }
+    }
+
+    // --- ARSIP DOKUMEN ---
+    if (part.panel === "arsip" && part.kind === "panel_item" && part.partitionId.startsWith("arsip_d_")) {
+      const source = obj.source === "sop" ? "sop" : "ikss";
+      const id = makeSafeId("ars", [userId, obj.id || part.partitionId]);
+      arsipRows.push({
+        key: id,
+        values: [
+          id,
+          userId,
+          source,
+          clampStr(obj.subType, 80),
+          clampStr(obj.title || "Arsip Dokumen", 260, "Arsip Dokumen"),
+          clampStr(obj.periodeLabel, 120),
+          clampStr(obj.sasaranSummary, 300),
+          Boolean(obj.isAutoArchive),
+          JSON.stringify(obj).slice(0, 120_000),
+        ],
+      });
+      queuedCount += 1;
+    }
+  }
+
+  const flushTasks: Array<{ label: string; run: () => Promise<number> }> = [];
+  if (pmSekolahRows.length > 0) {
+    flushTasks.push({
+      label: "penerima_sekolah",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "penerima_manfaat",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "id_sppg",
+            "hari_ke",
+            "nama_unit",
+            "alamat_desa",
+            "tipe_unit",
+            "kategori",
+            "porsi_besar",
+            "porsi_kecil",
+            "alergi_besar",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "id_sppg",
+            "nama_unit",
+            "alamat_desa",
+            "porsi_besar",
+            "porsi_kecil",
+            "alergi_besar",
+          ],
+          rows: pmSekolahRows,
+        }),
+    });
+  }
+  if (pmTigabRows.length > 0) {
+    flushTasks.push({
+      label: "penerima_3b",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "penerima_manfaat",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "id_sppg",
+            "hari_ke",
+            "nama_unit",
+            "alamat_desa",
+            "tipe_unit",
+            "kategori",
+            "bumil",
+            "busui",
+            "balita",
+            "mp_asi",
+            "alergi_kecil",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "id_sppg",
+            "nama_unit",
+            "bumil",
+            "busui",
+            "balita",
+            "mp_asi",
+            "alergi_kecil",
+          ],
+          rows: pmTigabRows,
+        }),
+    });
+  }
+  if (pmDateRows.length > 0) {
+    flushTasks.push({
+      label: "penerima_date",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "penerima_manfaat",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "id_sppg",
+            "hari_ke",
+            "tanggal",
+            "nama_unit",
+            "tipe_unit",
+            "kategori",
+            "balita_target_id",
+            "porsi_besar",
+            "porsi_kecil",
+            "bumil",
+            "busui",
+            "alergi_besar",
+            "alergi_kecil",
+            "sampel_besar",
+            "sampel_kecil",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "hari_ke",
+            "tanggal",
+            "nama_unit",
+            "tipe_unit",
+            "kategori",
+            "balita_target_id",
+            "porsi_besar",
+            "porsi_kecil",
+            "bumil",
+            "busui",
+            "alergi_besar",
+            "alergi_kecil",
+            "sampel_besar",
+            "sampel_kecil",
+          ],
+          rows: pmDateRows,
+        }),
+    });
+  }
+  if (menuRows.length > 0) {
+    flushTasks.push({
+      label: "master_menu",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "master_menu",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "plan_id",
+            "plan_title",
+            "diet_type",
+            "sasaran_ids",
+            "hari_ke",
+            "tanggal",
+            "nama_menu",
+            "karbohidrat",
+            "lauk_hewani",
+            "lauk_nabati",
+            "sayur",
+            "buah",
+            "susu",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "plan_title",
+            "diet_type",
+            "sasaran_ids",
+            "hari_ke",
+            "tanggal",
+            "nama_menu",
+            "karbohidrat",
+            "lauk_hewani",
+            "lauk_nabati",
+            "sayur",
+            "buah",
+            "susu",
+          ],
+          rows: menuRows,
+        }),
+    });
+  }
+  if (giziRows.length > 0) {
+    flushTasks.push({
+      label: "sandbox_gizi",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "sandbox_gizi",
+          columns: [
+            "id",
+            "user_id",
+            "tipe_entri",
+            "nama_menu_resep",
+            "tkpi_id",
+            "nama_bahan",
+            "berat_bb",
+            "harga_satuan",
+            "bdd",
+            "catatan",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "nama_menu_resep",
+            "tkpi_id",
+            "nama_bahan",
+            "berat_bb",
+            "harga_satuan",
+            "bdd",
+            "catatan",
+          ],
+          rows: giziRows,
+        }),
+    });
+  }
+  if (fcRows.length > 0) {
+    flushTasks.push({
+      label: "nilai_gizi_food_cost",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "nilai_gizi_food_cost",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "hari_ke",
+            "tanggal",
+            "jenis_menu",
+            "kategori_label",
+            "porsi_tipe",
+            "nama_menu",
+            "tkpi_id",
+            "nama_bahan",
+            "berat_bb",
+            "satuan_po",
+            "harga_satuan",
+            "formula",
+            "bdd",
+            "buffer_pct",
+            "bumbu_pct",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "hari_ke",
+            "tanggal",
+            "nama_menu",
+            "tkpi_id",
+            "nama_bahan",
+            "berat_bb",
+            "satuan_po",
+            "harga_satuan",
+            "formula",
+            "bdd",
+            "buffer_pct",
+            "bumbu_pct",
+          ],
+          rows: fcRows,
+        }),
+    });
+  }
+  if (poRows.length > 0) {
+    flushTasks.push({
+      label: "po_bahan",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "po_bahan",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "nomor_po",
+            "tanggal_po",
+            "nama_sheet",
+            "nama_pemasok",
+            "kontak_pemasok",
+            "kategori_bahan",
+            "nama_bahan",
+            "jumlah",
+            "satuan",
+            "harga_satuan",
+            "total_harga",
+            "status_po",
+            "keterangan",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "tanggal_po",
+            "nama_pemasok",
+            "nama_bahan",
+            "jumlah",
+            "satuan",
+            "harga_satuan",
+            "total_harga",
+            "keterangan",
+          ],
+          rows: poRows,
+        }),
+    });
+  }
+  if (ikssRows.length > 0) {
+    flushTasks.push({
+      label: "menu_ikss",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "menu_ikss",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "group_key",
+            "hari_ke",
+            "tanggal",
+            "nama_menu",
+            "jumlah_manfaat",
+            "energi_kkal",
+            "protein_g",
+            "lemak_g",
+            "kh_g",
+            "serat_g",
+            "posted",
+            "posted_at",
+            "caption",
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "tanggal",
+            "nama_menu",
+            "jumlah_manfaat",
+            "energi_kkal",
+            "protein_g",
+            "lemak_g",
+            "kh_g",
+            "serat_g",
+            "posted",
+            "posted_at",
+            "caption",
+          ],
+          rows: ikssRows,
+        }),
+    });
+  }
+  if (sopRows.length > 0) {
+    flushTasks.push({
+      label: "form_sop",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "form_sop",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "sub_tab",
+            "tanggal",
+            "kelompok_sasaran",
+            "nama_hidangan_menu",
+            "status_hasil",
+            "petugas",
+            "payload",
+          ],
+          casts: { 9: "::jsonb" },
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "tanggal",
+            "kelompok_sasaran",
+            "nama_hidangan_menu",
+            "status_hasil",
+            "petugas",
+            "payload",
+          ],
+          rows: sopRows,
+          maxRowsPerBatch: 20,
+        }),
+    });
+  }
+  if (arsipRows.length > 0) {
+    flushTasks.push({
+      label: "arsip_dokumen",
+      run: () =>
+        batchUpsertRows(sql, {
+          table: "arsip_dokumen",
+          columns: [
+            "id",
+            "user_id",
+            "source",
+            "sub_type",
+            "title",
+            "periode_label",
+            "sasaran_summary",
+            "is_auto_archive",
+            "payload",
+          ],
+          casts: { 8: "::jsonb" },
+          conflictTarget: "id",
+          updateColumns: [
+            "source",
+            "sub_type",
+            "title",
+            "periode_label",
+            "sasaran_summary",
+            "is_auto_archive",
+            "payload",
+          ],
+          rows: arsipRows,
+          maxRowsPerBatch: 15,
+        }),
+    });
+  }
+
+  if (flushTasks.length > 0) {
+    const settled = await Promise.allSettled(flushTasks.map((t) => t.run()));
+    settled.forEach((res, idx) => {
+      if (res.status === "fulfilled") {
+        projectedRows += res.value;
+      } else {
+        console.warn(
+          `[Neon] Project ${flushTasks[idx].label} warning:`,
+          res.reason instanceof Error ? res.reason.message : String(res.reason)
+        );
+      }
+    });
   }
 
   return { projectedRows, sppgProfileId };
@@ -1660,15 +2012,13 @@ export async function deletePartitionsFromNeon(
   try {
     await ensureNeonSchemaReady();
     const sql = getSqlClient();
-    let deletedCount = 0;
-    for (const pid of cleanIds) {
-      await sql.query(
-        `DELETE FROM workspace_partitions WHERE user_id = $1 AND partition_id = $2`,
-        [userId, pid]
-      );
-      deletedCount += 1;
-    }
-    return { ok: true, deletedCount };
+    await withNeonRetry(() =>
+      sql.query(
+        `DELETE FROM workspace_partitions WHERE user_id = $1 AND partition_id = ANY($2::text[])`,
+        [userId, cleanIds]
+      )
+    );
+    return { ok: true, deletedCount: cleanIds.length };
   } catch (err) {
     console.warn(
       "[Neon] Delete partitions warning:",
@@ -1732,6 +2082,7 @@ export async function syncPartitionsToNeon(
         role: userMeta?.role,
       });
 
+      const partitionRowsToUpsert: Array<{ key: string; values: unknown[] }> = [];
       for (const item of partitions) {
         const partitionId = String(item.partitionId || "").trim();
         const panel = String(item.panel || "").trim();
@@ -1744,43 +2095,51 @@ export async function syncPartitionsToNeon(
         if (!ALLOWED_PANELS.has(panel)) continue;
         if (Buffer.byteLength(dataStr, "utf8") > MAX_PARTITION_BYTES) continue;
 
-        await withNeonRetry(() =>
-          sql.query(
-            `INSERT INTO workspace_partitions (
-              user_id, partition_id, panel, kind, date_key, data, tx_id, tx_revision, writer_id, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now())
-            ON CONFLICT (user_id, partition_id) DO UPDATE SET
-              panel = EXCLUDED.panel,
-              kind = EXCLUDED.kind,
-              date_key = EXCLUDED.date_key,
-              data = EXCLUDED.data,
-              tx_id = EXCLUDED.tx_id,
-              tx_revision = EXCLUDED.tx_revision,
-              writer_id = EXCLUDED.writer_id,
-              updated_at = now()`,
-            [
-              userId,
-              partitionId,
-              panel,
-              kind,
-              item.dateKey ? String(item.dateKey).slice(0, 16) : null,
-              dataStr,
-              item.txId ? String(item.txId).slice(0, 64) : null,
-              Number.isFinite(item.txRevision)
-                ? Math.max(0, Math.floor(Number(item.txRevision)))
-                : 0,
-              item.writerId ? String(item.writerId).slice(0, 64) : null,
-            ]
-          )
-        );
-        syncedCount += 1;
+        partitionRowsToUpsert.push({
+          key: `${userId}:${partitionId}`,
+          values: [
+            userId,
+            partitionId,
+            panel,
+            kind,
+            item.dateKey ? String(item.dateKey).slice(0, 16) : null,
+            dataStr,
+            item.txId ? String(item.txId).slice(0, 64) : null,
+            Number.isFinite(item.txRevision)
+              ? Math.max(0, Math.floor(Number(item.txRevision)))
+              : 0,
+            item.writerId ? String(item.writerId).slice(0, 64) : null,
+          ],
+        });
+      }
+
+      if (partitionRowsToUpsert.length > 0) {
+        syncedCount = await batchUpsertRows(sql, {
+          table: "workspace_partitions",
+          columns: [
+            "user_id",
+            "partition_id",
+            "panel",
+            "kind",
+            "date_key",
+            "data",
+            "tx_id",
+            "tx_revision",
+            "writer_id",
+          ],
+          conflictTarget: "user_id, partition_id",
+          updateColumns: ["panel", "kind", "date_key", "data", "tx_id", "tx_revision", "writer_id"],
+          rows: partitionRowsToUpsert,
+          maxRowsPerBatch: 15,
+          maxBytesPerBatch: 1_800_000,
+        });
       }
 
       if (userMeta?.deletedPartitionIds?.length) {
         await deletePartitionsFromNeon(userId, userMeta.deletedPartitionIds);
       }
 
-      // Automatically project structured data into the dedicated Neon module tables
+      // Automatically project structured data into the dedicated Neon module tables (batched & parallel)
       const projRes = await projectPartitionsToRelationalTables(
         sql,
         userId,
@@ -1794,6 +2153,10 @@ export async function syncPartitionsToNeon(
     } catch (err) {
       const errMsg =
         err instanceof Error ? err.message : "Gagal menyimpan partisi ke Neon.";
+      if (errMsg.includes("23503") || errMsg.toLowerCase().includes("foreign key")) {
+        ensuredNeonUsersCache.delete(userId);
+        userSppgProfileCache.delete(userId);
+      }
       console.error("[Neon] Sync partitions failed:", errMsg);
       const safeErr =
         "Gagal menyimpan partisi ke Neon. Pastikan DATABASE_URL valid dan branch aktif.";
@@ -1902,6 +2265,11 @@ export async function resetNeonUserData(params: {
         await sql.query(`DELETE FROM ${table} WHERE user_id = $1`, [params.userId]);
       }
       clearedTables += 1;
+    }
+    if (params.resetAllUsers) {
+      userSppgProfileCache.clear();
+    } else {
+      userSppgProfileCache.delete(params.userId);
     }
     return { ok: true, clearedTables };
   } catch (err) {

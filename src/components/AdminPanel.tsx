@@ -41,6 +41,7 @@ import {
   updateActiveAccessResetFloor,
   useAuth,
 } from "../context/AuthContext.tsx";
+import AdminNeonUsersView from "./AdminNeonUsersView";
 import {
   Search,
   Download,
@@ -161,6 +162,13 @@ interface AdminPanelProps {
   onConsumedOpenBackupSetup?: () => void;
   onBackupDbConfigChanged?: () => void;
   onRetryPrimarySync?: () => Promise<void> | void;
+  onSyncAllToNeon?: () => Promise<{
+    ok: boolean;
+    syncedCount?: number;
+    projectedRows?: number;
+    neonOk?: boolean;
+    error?: string;
+  }>;
 }
 
 type StatusFilter =
@@ -170,7 +178,7 @@ type StatusFilter =
   | "belum_batas_waktu"
   | "kedaluwarsa"
   | "diblokir";
-type AdminPanelView = "users" | "audit_logs";
+type AdminPanelView = "users" | "neon_users" | "audit_logs";
 
 type AuditCategory =
   | "acc"
@@ -879,6 +887,7 @@ export default function AdminPanel({
   onConsumedOpenBackupSetup,
   onBackupDbConfigChanged,
   onRetryPrimarySync,
+  onSyncAllToNeon,
 }: AdminPanelProps) {
   const { user: authUser, userProfile: authUserProfile } = useAuth();
   const [firebaseAuthUser, setFirebaseAuthUser] = useState<User | null>(() => auth.currentUser);
@@ -986,11 +995,11 @@ export default function AdminPanel({
     entries: AllUsersBackupEntry[];
   } | null>(null);
   const [restoreTargetUid, setRestoreTargetUid] = useState<string>("auto");
-  const [isBackupDbModalOpen, setIsBackupDbModalOpen] = useState(Boolean(initialOpenBackupSetup));
+  const [isBackupDbModalOpen, setIsBackupDbModalOpen] = useState(false);
 
   useEffect(() => {
     if (initialOpenBackupSetup) {
-      setIsBackupDbModalOpen(true);
+      setPanelView("neon_users");
       onConsumedOpenBackupSetup?.();
     }
   }, [initialOpenBackupSetup, onConsumedOpenBackupSetup]);
@@ -1994,6 +2003,27 @@ export default function AdminPanel({
 
       await Promise.all([
         syncUserToRealtimeHub(updatedRecord),
+        idToken
+          ? fetch("/api/admin/neon-users/access", {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                userId: updatedRecord.uid,
+                email,
+                approvalStatus:
+                  effectiveStatus === "aktif"
+                    ? "aktif"
+                    : effectiveStatus === "diblokir"
+                      ? "diblokir"
+                      : "menunggu",
+                role: effectivePeran === "ADMIN" ? "ADMIN" : "USER",
+                note: nextKeterangan,
+              }),
+            }).catch(() => null)
+          : Promise.resolve(null),
         ...docIds.map(async (docId) => {
           const cleanPayload = stripUndefinedDeep({
             ...updatedRecord,
@@ -4472,6 +4502,23 @@ export default function AdminPanel({
 
             <button
               type="button"
+              id="admin-tab-neon-users"
+              onClick={() => setPanelView("neon_users")}
+              className={`relative pb-3 text-sm font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-2 transition cursor-pointer ${
+                panelView === "neon_users"
+                  ? "text-slate-900 font-semibold"
+                  : "text-slate-500 hover:text-slate-800"
+              }`}
+            >
+              <Database className="w-4 h-4" />
+              <span>Pengguna &amp; Neon DB</span>
+              {panelView === "neon_users" && (
+                <span className="absolute inset-x-0 bottom-0 h-0.5 bg-emerald-600 rounded-full" />
+              )}
+            </button>
+
+            <button
+              type="button"
               id="admin-tab-audit-logs"
               onClick={() => setPanelView("audit_logs")}
               className={`relative pb-3 text-sm font-medium whitespace-nowrap shrink-0 inline-flex items-center gap-2 transition cursor-pointer ${
@@ -5558,6 +5605,13 @@ export default function AdminPanel({
               )}
             </section>
           </>
+        ) : panelView === "neon_users" ? (
+          <AdminNeonUsersView
+            isMainAdmin={Boolean(isMainAdminSession)}
+            onSyncAllToNeon={onSyncAllToNeon}
+            onNotify={showToast}
+            onUserUpdated={() => handleManualRefresh(false)}
+          />
         ) : (
           /* AUDIT LOG VIEW */
           <section className="space-y-4">

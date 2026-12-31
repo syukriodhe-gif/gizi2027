@@ -32,10 +32,13 @@ import {
   insertNeonComment,
   isNeonConfigured,
   listNeonComments,
+  listNeonUsers,
   loadWorkspaceFromNeon,
+  registerNeonUserLogin,
   resetNeonUserData,
   setupNeonSchema,
   syncPartitionsToNeon,
+  updateNeonUserAccess,
 } from "./server/neonDb.ts";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -7202,6 +7205,167 @@ export async function createApp(options?: {
     }
     const result = await setupNeonSchema(true);
     res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  app.post("/api/neon/register-user", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const email = normalizeEmail(authUser.email || req.body?.email || "");
+    if (!email) {
+      res.status(400).json({ ok: false, error: "Email aktif diperlukan." });
+      return;
+    }
+    const displayName = clampField(req.body?.displayName || "", 160);
+    const namaSppg = clampField(req.body?.namaSppg || req.body?.namaSPPG || "", 180);
+    const isMain = isProtectedMainAdminEmail(email);
+
+    const neonRes = await registerNeonUserLogin({
+      userId: authUser.uid,
+      email,
+      displayName,
+      namaSppg,
+      isMainAdmin: isMain,
+    });
+
+    // Mirror registration metadata into real-time Hub so Panel Admin sees new logins immediately
+    if (!realtimeUsers.has(authUser.uid)) {
+      const nowIso = new Date().toISOString();
+      realtimeUsers.set(authUser.uid, {
+        uid: authUser.uid,
+        id: authUser.uid,
+        email,
+        namaLengkap: displayName || email.split("@")[0],
+        namaSPPG: namaSppg,
+        peran: isMain ? "ADMIN" : neonRes.user?.role || "USER",
+        statusPersetujuan: isMain ? "aktif" : neonRes.user?.approvalStatus || "menunggu",
+        keterangan: isMain ? "Administrator Utama" : "Terdaftar otomatis saat login email aktif",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+      schedulePersistRealtimeCache();
+    }
+
+    res.status(neonRes.ok || !neonRes.configured ? 200 : 400).json(neonRes);
+  });
+
+  app.get("/api/admin/neon-users", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    if (!authUser.isAdmin && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Admin yang dapat mengakses daftar pengguna Neon Console.",
+      });
+      return;
+    }
+    const result = await listNeonUsers();
+    res.setHeader("Cache-Control", "no-store");
+    res.status(result.ok || !result.configured ? 200 : 400).json(result);
+  });
+
+  app.post("/api/admin/neon-users/access", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    if (!authUser.isAdmin && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Admin yang dapat mengonfirmasi akses pengguna.",
+      });
+      return;
+    }
+    const targetEmail = normalizeEmail(req.body?.email || "");
+    const targetUserId = clampField(req.body?.userId || "", 128);
+    if (targetEmail && isProtectedMainAdminEmail(targetEmail)) {
+      res.status(403).json({
+        ok: false,
+        error: "Akun Administrator Utama tidak dapat dibatasi atau diubah perannya.",
+      });
+      return;
+    }
+    const rawStatus = String(req.body?.approvalStatus || "").trim().toLowerCase();
+    const approvalStatus: "menunggu" | "aktif" | "diblokir" | undefined =
+      rawStatus === "aktif" || rawStatus === "menunggu" || rawStatus === "diblokir"
+        ? (rawStatus as "menunggu" | "aktif" | "diblokir")
+        : undefined;
+    const rawRole = String(req.body?.role || "").trim().toUpperCase();
+    const role: "USER" | "ADMIN" | undefined =
+      rawRole === "ADMIN" || rawRole === "USER" ? (rawRole as "USER" | "ADMIN") : undefined;
+
+    if (role && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Administrator Utama yang dapat mengubah peran Admin/User.",
+      });
+      return;
+    }
+
+    const note = typeof req.body?.note === "string" ? clampField(req.body.note, 300) : undefined;
+    const result = await updateNeonUserAccess({
+      userId: targetUserId || undefined,
+      email: targetEmail || undefined,
+      approvalStatus,
+      role,
+      note,
+      approvedBy: authUser.email,
+    });
+
+    if (result.ok && result.user) {
+      const u = result.user;
+      const nowIso = new Date().toISOString();
+      const existing = realtimeUsers.get(u.id) || {};
+      realtimeUsers.set(u.id, {
+        ...existing,
+        uid: u.id,
+        id: u.id,
+        email: u.email,
+        namaLengkap: u.displayName || existing.namaLengkap || u.email.split("@")[0],
+        namaSPPG: u.namaSppg || existing.namaSPPG || "",
+        peran: u.role,
+        statusPersetujuan: u.approvalStatus,
+        ...(u.approvalStatus === "aktif" ? { approvedAt: nowIso, suspensionMode: "" } : {}),
+        ...(u.note ? { keterangan: u.note } : {}),
+        updatedAt: nowIso,
+      });
+      schedulePersistRealtimeCache();
+      recordServerAuditLog({
+        category:
+          u.approvalStatus === "aktif"
+            ? "acc"
+            : u.approvalStatus === "diblokir"
+              ? "pemblokiran"
+              : "penangguhan",
+        actionLabel: "Update Akses Pengguna Neon Console",
+        ...resolveVerifiedActorInfo(authUser),
+        targetUid: u.id,
+        targetEmail: u.email,
+        targetName: u.displayName || u.email,
+        targetSppg: u.namaSppg || "-",
+        summary: `Admin mengubah akses ${u.email} di Neon Console menjadi ${u.approvalStatus.toUpperCase()} (${u.role}).`,
+        changes: [
+          {
+            field: "Status Neon",
+            before: String(existing.statusPersetujuan || "-"),
+            after: u.approvalStatus,
+          },
+          {
+            field: "Peran",
+            before: String(existing.peran || "-"),
+            after: u.role,
+          },
+        ],
+      });
+    }
+
+    res.status(result.ok || !result.configured ? 200 : 400).json(result);
   });
 
   app.post("/api/neon/sync-partition", async (req, res) => {

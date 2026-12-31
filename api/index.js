@@ -1346,13 +1346,26 @@ var SCHEMA_STATEMENTS = [
     id text PRIMARY KEY,
     email text NOT NULL DEFAULT '',
     display_name text NOT NULL DEFAULT '',
+    nama_sppg text NOT NULL DEFAULT '',
     role text NOT NULL DEFAULT 'USER' CHECK (role IN ('USER','ADMIN')),
+    approval_status text NOT NULL DEFAULT 'menunggu',
+    note text NOT NULL DEFAULT '',
+    last_login_at timestamptz,
+    approved_at timestamptz,
+    approved_by text,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS nama_sppg text NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS approval_status text NOT NULL DEFAULT 'menunggu'`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS note text NOT NULL DEFAULT ''`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at timestamptz`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_at timestamptz`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS approved_by text`,
   `CREATE INDEX IF NOT EXISTS idx_users_email ON users (email)`,
-  `INSERT INTO users (id, email, display_name, role)
-   VALUES ('legacy_user', '', 'Legacy User', 'USER')
+  `CREATE INDEX IF NOT EXISTS idx_users_approval_status ON users (approval_status)`,
+  `INSERT INTO users (id, email, display_name, role, approval_status)
+   VALUES ('legacy_user', '', 'Legacy User', 'USER', 'aktif')
    ON CONFLICT (id) DO NOTHING`,
   `CREATE TABLE IF NOT EXISTS workspace_partitions (
     user_id text NOT NULL,
@@ -1714,12 +1727,19 @@ async function ensureNeonSchemaReady() {
       const existing = new Set(rows.map((r) => String(r.table_name)));
       const allPresent = ALL_SCHEMA_TABLES.every((t) => existing.has(t));
       if (allPresent) {
-        const fkCheck = await withNeonRetry(
-          () => sql.query(
-            `SELECT conname FROM pg_constraint WHERE conname = 'fk_comments_user'`
+        const [fkCheck, colCheck] = await Promise.all([
+          withNeonRetry(
+            () => sql.query(
+              `SELECT conname FROM pg_constraint WHERE conname = 'fk_comments_user'`
+            )
+          ),
+          withNeonRetry(
+            () => sql.query(
+              `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'approval_status'`
+            )
           )
-        );
-        if (fkCheck.length > 0) {
+        ]);
+        if (fkCheck.length > 0 && colCheck.length > 0) {
           schemaReadyForUrl = url;
           return true;
         }
@@ -3075,6 +3095,241 @@ async function deleteNeonComment(params) {
   } catch (err) {
     console.error("[Neon] Delete comment failed:", err instanceof Error ? err.message : String(err));
     return { ok: false, error: "Gagal menghapus komentar dari Neon PostgreSQL." };
+  }
+}
+var normalizeNeonApproval = (raw) => {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "aktif" || s === "approved" || s === "active") return "aktif";
+  if (s === "diblokir" || s === "blocked" || s === "suspended" || s === "ditangguhkan") return "diblokir";
+  return "menunggu";
+};
+var mapNeonUserRow = (r) => ({
+  id: String(r.id || ""),
+  email: String(r.email || ""),
+  displayName: String(r.display_name || ""),
+  namaSppg: String(r.nama_sppg || ""),
+  role: String(r.role || "").toUpperCase() === "ADMIN" ? "ADMIN" : "USER",
+  approvalStatus: normalizeNeonApproval(r.approval_status),
+  note: String(r.note || ""),
+  partitionCount: Number(r.partition_count || 0),
+  lastLoginAt: r.last_login_at ? String(r.last_login_at) : null,
+  lastSavedAt: r.last_saved_at ? String(r.last_saved_at) : null,
+  approvedAt: r.approved_at ? String(r.approved_at) : null,
+  approvedBy: r.approved_by ? String(r.approved_by) : null,
+  createdAt: r.created_at ? String(r.created_at) : null,
+  updatedAt: r.updated_at ? String(r.updated_at) : null
+});
+async function registerNeonUserLogin(params) {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      configured: false,
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server."
+    };
+  }
+  const safeId = String(params.userId || "").trim();
+  const safeEmail = String(params.email || "").trim().toLowerCase().slice(0, 256);
+  if (!SAFE_ID_PATTERN.test(safeId) || !safeEmail) {
+    return { ok: false, configured: true, error: "Identitas pengguna tidak valid." };
+  }
+  const safeName = String(params.displayName || "").trim().slice(0, 160);
+  const safeSppg = String(params.namaSppg || "").trim().slice(0, 180);
+  const isMain = Boolean(params.isMainAdmin);
+  const initialRole = isMain ? "ADMIN" : "USER";
+  const initialApproval = isMain ? "aktif" : "menunggu";
+  const initialNote = isMain ? "Administrator Utama" : "Menunggu konfirmasi Admin";
+  try {
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      return {
+        ok: false,
+        configured: true,
+        error: "Skema tabel Neon PostgreSQL belum siap."
+      };
+    }
+    const sql = getSqlClient();
+    const rows = await withNeonRetry(
+      () => sql.query(
+        `INSERT INTO users (id, email, display_name, nama_sppg, role, approval_status, note, last_login_at, approved_at, approved_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, now(), CASE WHEN $6 = 'aktif' THEN now() ELSE NULL END, CASE WHEN $6 = 'aktif' THEN 'system_main_admin' ELSE NULL END, now(), now())
+         ON CONFLICT (id) DO UPDATE SET
+           email = CASE WHEN EXCLUDED.email <> '' THEN EXCLUDED.email ELSE users.email END,
+           display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE users.display_name END,
+           nama_sppg = CASE WHEN EXCLUDED.nama_sppg <> '' THEN EXCLUDED.nama_sppg ELSE users.nama_sppg END,
+           role = CASE WHEN $8 THEN 'ADMIN' ELSE users.role END,
+           approval_status = CASE WHEN $8 THEN 'aktif' ELSE users.approval_status END,
+           approved_at = CASE WHEN $8 AND users.approved_at IS NULL THEN now() ELSE users.approved_at END,
+           last_login_at = now(),
+           updated_at = now()
+         RETURNING id, email, display_name, nama_sppg, role, approval_status, note, last_login_at, approved_at, approved_by, created_at, updated_at`,
+        [safeId, safeEmail, safeName, safeSppg, initialRole, initialApproval, initialNote, isMain]
+      )
+    );
+    const mapped = rows[0] ? mapNeonUserRow(rows[0]) : void 0;
+    if (mapped) {
+      const url = getNeonDatabaseUrl() || "";
+      ensuredNeonUsersCache.set(safeId, `${url}|${mapped.email}|${mapped.displayName}|${mapped.role}`);
+    }
+    return { ok: true, configured: true, user: mapped };
+  } catch (err) {
+    console.error("[Neon] Register user failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      configured: true,
+      error: "Gagal mendaftarkan pengguna ke database Neon Console."
+    };
+  }
+}
+async function listNeonUsers() {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      configured: false,
+      users: [],
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server."
+    };
+  }
+  try {
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      return {
+        ok: false,
+        configured: true,
+        users: [],
+        error: "Skema tabel Neon PostgreSQL belum siap."
+      };
+    }
+    const sql = getSqlClient();
+    const rows = await withNeonRetry(
+      () => sql.query(
+        `SELECT
+           u.id,
+           u.email,
+           u.display_name,
+           u.nama_sppg,
+           u.role,
+           u.approval_status,
+           u.note,
+           u.last_login_at,
+           u.approved_at,
+           u.approved_by,
+           u.created_at,
+           u.updated_at,
+           COALESCE(p.cnt, 0) AS partition_count,
+           p.last_saved_at
+         FROM users u
+         LEFT JOIN (
+           SELECT user_id, COUNT(*)::int AS cnt, MAX(updated_at) AS last_saved_at
+           FROM workspace_partitions
+           GROUP BY user_id
+         ) p ON p.user_id = u.id
+         WHERE u.id <> 'legacy_user'
+         ORDER BY
+           CASE u.approval_status WHEN 'menunggu' THEN 0 WHEN 'aktif' THEN 1 ELSE 2 END ASC,
+           COALESCE(u.last_login_at, u.updated_at, u.created_at) DESC
+         LIMIT 500`
+      )
+    );
+    return {
+      ok: true,
+      configured: true,
+      users: rows.map(mapNeonUserRow)
+    };
+  } catch (err) {
+    console.error("[Neon] List users failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      configured: true,
+      users: [],
+      error: "Gagal membaca daftar pengguna dari Neon Console."
+    };
+  }
+}
+async function updateNeonUserAccess(params) {
+  if (!isNeonConfigured()) {
+    const conn = inspectNeonConnection();
+    return {
+      ok: false,
+      configured: false,
+      error: conn.diagnosticMessage || "DATABASE_URL belum diatur di server."
+    };
+  }
+  const safeId = params.userId ? String(params.userId).trim() : "";
+  const safeEmail = params.email ? String(params.email).trim().toLowerCase().slice(0, 256) : "";
+  if ((!safeId || !SAFE_ID_PATTERN.test(safeId)) && !safeEmail) {
+    return { ok: false, configured: true, error: "ID atau email pengguna diperlukan." };
+  }
+  const nextStatus = params.approvalStatus ? normalizeNeonApproval(params.approvalStatus) : null;
+  const nextRole = params.role === "ADMIN" ? "ADMIN" : params.role === "USER" ? "USER" : null;
+  const nextNote = typeof params.note === "string" ? params.note.trim().slice(0, 300) : null;
+  const actorEmail = String(params.approvedBy || "").trim().slice(0, 200);
+  try {
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) {
+      return {
+        ok: false,
+        configured: true,
+        error: "Skema tabel Neon PostgreSQL belum siap."
+      };
+    }
+    const sql = getSqlClient();
+    const targetCondition = safeId && SAFE_ID_PATTERN.test(safeId) ? `id = $1` : `lower(email) = $1`;
+    const targetVal = safeId && SAFE_ID_PATTERN.test(safeId) ? safeId : safeEmail;
+    const existing = await withNeonRetry(
+      () => sql.query(`SELECT id FROM users WHERE ${targetCondition} LIMIT 1`, [targetVal])
+    );
+    if (existing.length === 0 && safeEmail) {
+      const insertId = safeId && SAFE_ID_PATTERN.test(safeId) ? safeId : `email_${crypto2.createHash("sha256").update(safeEmail).digest("hex").slice(0, 20)}`;
+      const inserted = await withNeonRetry(
+        () => sql.query(
+          `INSERT INTO users (id, email, display_name, role, approval_status, note, approved_at, approved_by, created_at, updated_at)
+           VALUES ($1, $2, '', $3, $4, $5, CASE WHEN $4 = 'aktif' THEN now() ELSE NULL END, CASE WHEN $4 = 'aktif' THEN $6 ELSE NULL END, now(), now())
+           ON CONFLICT (id) DO UPDATE SET
+             email = EXCLUDED.email,
+             role = COALESCE($3, users.role),
+             approval_status = COALESCE($4, users.approval_status),
+             note = COALESCE($5, users.note),
+             approved_at = CASE WHEN $4 = 'aktif' THEN now() ELSE users.approved_at END,
+             approved_by = CASE WHEN $4 = 'aktif' THEN $6 ELSE users.approved_by END,
+             updated_at = now()
+           RETURNING id, email, display_name, nama_sppg, role, approval_status, note, last_login_at, approved_at, approved_by, created_at, updated_at`,
+          [insertId, safeEmail, nextRole || "USER", nextStatus || "menunggu", nextNote || "", actorEmail]
+        )
+      );
+      ensuredNeonUsersCache.delete(insertId);
+      return { ok: true, configured: true, user: inserted[0] ? mapNeonUserRow(inserted[0]) : void 0 };
+    }
+    const updated = await withNeonRetry(
+      () => sql.query(
+        `UPDATE users
+         SET
+           approval_status = COALESCE($2, approval_status),
+           role = COALESCE($3, role),
+           note = COALESCE($4, note),
+           approved_at = CASE WHEN $2 = 'aktif' THEN now() WHEN $2 IN ('menunggu','diblokir') THEN NULL ELSE approved_at END,
+           approved_by = CASE WHEN $2 = 'aktif' THEN $5 WHEN $2 IN ('menunggu','diblokir') THEN NULL ELSE approved_by END,
+           updated_at = now()
+         WHERE ${targetCondition}
+         RETURNING id, email, display_name, nama_sppg, role, approval_status, note, last_login_at, approved_at, approved_by, created_at, updated_at`,
+        [targetVal, nextStatus, nextRole, nextNote, actorEmail]
+      )
+    );
+    if (updated[0]?.id) ensuredNeonUsersCache.delete(String(updated[0].id));
+    return {
+      ok: updated.length > 0,
+      configured: true,
+      user: updated[0] ? mapNeonUserRow(updated[0]) : void 0,
+      ...updated.length === 0 ? { error: "Pengguna tidak ditemukan di Neon Console." } : {}
+    };
+  } catch (err) {
+    console.error("[Neon] Update user access failed:", err instanceof Error ? err.message : String(err));
+    return {
+      ok: false,
+      configured: true,
+      error: "Gagal memperbarui status akses pengguna di Neon Console."
+    };
   }
 }
 
@@ -8196,6 +8451,147 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     const result = await setupNeonSchema(true);
     res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.post("/api/neon/register-user", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const email = normalizeEmail(authUser.email || req.body?.email || "");
+    if (!email) {
+      res.status(400).json({ ok: false, error: "Email aktif diperlukan." });
+      return;
+    }
+    const displayName = clampField(req.body?.displayName || "", 160);
+    const namaSppg = clampField(req.body?.namaSppg || req.body?.namaSPPG || "", 180);
+    const isMain = isProtectedMainAdminEmail(email);
+    const neonRes = await registerNeonUserLogin({
+      userId: authUser.uid,
+      email,
+      displayName,
+      namaSppg,
+      isMainAdmin: isMain
+    });
+    if (!realtimeUsers.has(authUser.uid)) {
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      realtimeUsers.set(authUser.uid, {
+        uid: authUser.uid,
+        id: authUser.uid,
+        email,
+        namaLengkap: displayName || email.split("@")[0],
+        namaSPPG: namaSppg,
+        peran: isMain ? "ADMIN" : neonRes.user?.role || "USER",
+        statusPersetujuan: isMain ? "aktif" : neonRes.user?.approvalStatus || "menunggu",
+        keterangan: isMain ? "Administrator Utama" : "Terdaftar otomatis saat login email aktif",
+        createdAt: nowIso,
+        updatedAt: nowIso
+      });
+      schedulePersistRealtimeHub();
+    }
+    res.status(neonRes.ok || !neonRes.configured ? 200 : 400).json(neonRes);
+  });
+  app.get("/api/admin/neon-users", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    if (!authUser.isAdmin && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Admin yang dapat mengakses daftar pengguna Neon Console."
+      });
+      return;
+    }
+    const result = await listNeonUsers();
+    res.setHeader("Cache-Control", "no-store");
+    res.status(result.ok || !result.configured ? 200 : 400).json(result);
+  });
+  app.post("/api/admin/neon-users/access", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    if (!authUser.isAdmin && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Admin yang dapat mengonfirmasi akses pengguna."
+      });
+      return;
+    }
+    const targetEmail = normalizeEmail(req.body?.email || "");
+    const targetUserId = clampField(req.body?.userId || "", 128);
+    if (targetEmail && isProtectedMainAdminEmail(targetEmail)) {
+      res.status(403).json({
+        ok: false,
+        error: "Akun Administrator Utama tidak dapat dibatasi atau diubah perannya."
+      });
+      return;
+    }
+    const rawStatus = String(req.body?.approvalStatus || "").trim().toLowerCase();
+    const approvalStatus = rawStatus === "aktif" || rawStatus === "menunggu" || rawStatus === "diblokir" ? rawStatus : void 0;
+    const rawRole = String(req.body?.role || "").trim().toUpperCase();
+    const role = rawRole === "ADMIN" || rawRole === "USER" ? rawRole : void 0;
+    if (role && !authUser.isMainAdmin) {
+      res.status(403).json({
+        ok: false,
+        error: "Hanya Administrator Utama yang dapat mengubah peran Admin/User."
+      });
+      return;
+    }
+    const note = typeof req.body?.note === "string" ? clampField(req.body.note, 300) : void 0;
+    const result = await updateNeonUserAccess({
+      userId: targetUserId || void 0,
+      email: targetEmail || void 0,
+      approvalStatus,
+      role,
+      note,
+      approvedBy: authUser.email
+    });
+    if (result.ok && result.user) {
+      const u = result.user;
+      const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+      const existing = realtimeUsers.get(u.id) || {};
+      realtimeUsers.set(u.id, {
+        ...existing,
+        uid: u.id,
+        id: u.id,
+        email: u.email,
+        namaLengkap: u.displayName || existing.namaLengkap || u.email.split("@")[0],
+        namaSPPG: u.namaSppg || existing.namaSPPG || "",
+        peran: u.role,
+        statusPersetujuan: u.approvalStatus,
+        ...u.approvalStatus === "aktif" ? { approvedAt: nowIso, suspensionMode: "" } : {},
+        ...u.note ? { keterangan: u.note } : {},
+        updatedAt: nowIso
+      });
+      schedulePersistRealtimeHub();
+      recordServerAuditLog({
+        category: u.approvalStatus === "aktif" ? "acc" : u.approvalStatus === "diblokir" ? "pemblokiran" : "penangguhan",
+        actionLabel: "Update Akses Pengguna Neon Console",
+        ...resolveVerifiedActorInfo(authUser),
+        targetUid: u.id,
+        targetEmail: u.email,
+        targetName: u.displayName || u.email,
+        targetSppg: u.namaSppg || "-",
+        summary: `Admin mengubah akses ${u.email} di Neon Console menjadi ${u.approvalStatus.toUpperCase()} (${u.role}).`,
+        changes: [
+          {
+            field: "Status Neon",
+            before: String(existing.statusPersetujuan || "-"),
+            after: u.approvalStatus
+          },
+          {
+            field: "Peran",
+            before: String(existing.peran || "-"),
+            after: u.role
+          }
+        ]
+      });
+    }
+    res.status(result.ok || !result.configured ? 200 : 400).json(result);
   });
   app.post("/api/neon/sync-partition", async (req, res) => {
     const authUser = await verifyFirebaseBearerToken(req);

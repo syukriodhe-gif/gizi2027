@@ -462,7 +462,8 @@ export default function App() {
   };
 
   const [activeTab, setActiveTab] = useState<string>(() => {
-    return safeReadWorkspaceStorage("sisper_active_tab") || "dashboard";
+    const saved = safeReadWorkspaceStorage("sisper_active_tab") || "dashboard";
+    return saved === "database" ? "dashboard" : saved;
   });
   const [tkpiSearchQuery, setTkpiSearchQuery] = useState<string>("");
 
@@ -1416,6 +1417,30 @@ export default function App() {
     if (!user?.uid || isDemoUser || loadedCloudUid !== user.uid) return;
     void refreshDurableVaultStats(user.uid);
   }, [user?.uid, isDemoUser, loadedCloudUid, refreshDurableVaultStats]);
+
+  const registeredNeonUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!user?.uid || isDemoUser || !user.email) return;
+    if (registeredNeonUidRef.current === user.uid) return;
+    registeredNeonUidRef.current = user.uid;
+    void getActiveFirebaseIdToken(false)
+      .then((tok) => {
+        if (!tok) return;
+        return fetch("/api/neon/register-user", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${tok}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            email: user.email,
+            displayName: user.displayName || userProfile?.namaLengkap || profileRef.current.namaKepala || "",
+            namaSppg: profileRef.current.namaLembaga || userProfile?.namaSPPG || "",
+          }),
+        });
+      })
+      .catch(() => {});
+  }, [user?.uid, user?.email, user?.displayName, isDemoUser, userProfile?.namaLengkap, userProfile?.namaSPPG]);
 
   const supabaseSyncState: SupabaseSyncState | undefined = undefined;
 
@@ -3736,8 +3761,7 @@ export default function App() {
     if (lastBaselineUidRef.current === user.uid && syncedBaselineRef.current[key] === serialized) {
       return null;
     }
-    // Protect edited data locally in memory & IndexedDB without auto-syncing to cloud.
-    // Data will be pushed to the database & saved snapshot when the user clicks "Sinkronisasi".
+    // Save immediately to local storage / IndexedDB, then auto-sync directly to Neon Console per panel.
     pendingDirtyKeysRef.current.add(key);
     syncPendingDirtyListState();
     markCloudCommitPending([key]);
@@ -3747,12 +3771,17 @@ export default function App() {
       clearTimeout(atomicBatchTimerRef.current);
       atomicBatchTimerRef.current = null;
     }
-    setCloudStatusMessage("Belum Disinkron · Klik Sinkronisasi");
+    setCloudStatusMessage("Menyimpan perubahan...");
+    if (typeof navigator === "undefined" || navigator.onLine !== false) {
+      atomicBatchTimerRef.current = setTimeout(() => {
+        atomicBatchTimerRef.current = null;
+        void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
+      }, 1200);
+    }
     return null;
   };
 
-  // Manual sync mode: do not run automatic background cloud flushes on edit/focus/interval.
-  // Users trigger database + app storage sync explicitly via the "Sinkronisasi" button.
+  // Automatic debounced per-panel save: every edit saves directly from its panel to Neon Console.
 
   const memoizedWorkspaceSnapshot = useMemo(() => {
     if (activeTab !== "arsip") return undefined;
@@ -5511,7 +5540,8 @@ export default function App() {
       onOpenSaveGuide: () => setShowSaveGuideModal(true),
       onOpenBackupSetup: isAdminUser
         ? () => {
-            setActiveTab("database");
+            setOpenBackupSetupInAdmin(true);
+            setActiveTab("admin");
             window.scrollTo({ top: 0, behavior: "smooth" });
           }
         : undefined,
@@ -7898,7 +7928,8 @@ export default function App() {
       onSyncAllToSupabase: handleSyncAllToSupabase,
       onSyncAllToNeon: handleSyncAllToNeon,
       onOpenFullDatabaseSetup: () => {
-        setActiveTab("database");
+        setOpenBackupSetupInAdmin(true);
+        setActiveTab("admin");
         window.scrollTo({ top: 0, behavior: "smooth" });
       },
       onBackupConfigChanged: () => void refreshBackupDbPublicStatus(),
@@ -8777,7 +8808,6 @@ export default function App() {
     { id: "menu", label: "Master Menu", shortLabel: "Menu", icon: Utensils, color: "text-emerald-500", group: "utama", hint: "Susun siklus menu harian" },
     { id: "cekgizi", label: "Sandbox Gizi", shortLabel: "Sandbox", icon: Search, color: "text-purple-500", group: "utama", hint: "Koleksi menu, BB & simulasi gizi" },
     { id: "foodcost", label: "Nilai Gizi & Food Cost", shortLabel: "Food Cost", icon: DollarSign, color: "text-amber-500", group: "utama", hint: "Gramasi, gizi & harga bahan" },
-    { id: "database", label: "Setup Database", shortLabel: "Database", icon: HardDrive, color: "text-teal-600", group: "utama", hint: "Update per tanggal & cadangan anti-limit" },
     { id: "notalogistik", label: "PO Bahan", shortLabel: "PO Bahan", icon: FileText, color: "text-orange-500", group: "utama", hint: "Nota bahan baku & bumbu" },
     { id: "ikss", label: "Menu IKSS", shortLabel: "IKSS", icon: ClipboardList, color: "text-emerald-600", group: "dokumen", hint: "Rekap nilai gizi & foto" },
     { id: "sop", label: "Form SOP", shortLabel: "SOP", icon: ClipboardCheck, color: "text-teal-600", group: "dokumen", hint: "Organoleptik, sampel & suhu" },
@@ -8786,7 +8816,7 @@ export default function App() {
     { id: "tkpi", label: "Database TKPI 2020", shortLabel: "TKPI", icon: Database, color: "text-rose-500", group: "referensi", hint: "Katalog bahan & nilai gizi" },
     { id: "handbook", label: "Handbook", shortLabel: "Handbook", icon: Book, color: "text-indigo-500", group: "referensi", hint: "Cover & pedoman SPPG" },
     ...(isAdminUser
-      ? [{ id: "admin", label: "Panel Admin", shortLabel: "Admin", icon: Shield, color: "text-rose-600", group: "referensi", hint: "Kelola akses & batas waktu" }]
+      ? [{ id: "admin", label: "Panel Admin", shortLabel: "Admin", icon: Shield, color: "text-rose-600", group: "referensi", hint: "Konfirmasi pengguna & Neon DB" }]
       : []),
   ];
 
@@ -8794,9 +8824,10 @@ export default function App() {
     navTabItems.find((t) => t.id === activeTab) || navTabItems[0];
 
   const handleSelectNavTab = (tabId: string) => {
+    const resolvedTab = tabId === "database" ? (isAdminUser ? "admin" : "dashboard") : tabId;
     runAutoDocumentArchiveNow();
     flushPendingWorkspaceWrites();
-    setActiveTab(tabId);
+    setActiveTab(resolvedTab);
     setIsMobileMenuOpen(false);
     sessionStorage.setItem("sisper_user_tab_chosen", "true");
     window.scrollTo({ top: 0, behavior: "instant" as ScrollBehavior });
@@ -10234,27 +10265,6 @@ export default function App() {
             saveSync={saveSyncProps}
             requestedDay={requestedFoodCostDay}
             onClearRequestedDay={() => setRequestedFoodCostDay(null)}
-            databasePanelProps={sharedDatabasePanelProps}
-          />
-        )}
-
-        {activeTab === "database" && (
-          <DatabaseCommandPanel
-            variant="command_center"
-            selectedDay={activePlanningDay}
-            activeDateKey={activePlanningDateKeyRef.current}
-            formattedActiveDate={
-              activePlanningDateKeyRef.current
-                ? formatShortIndonesianDate(activePlanningDateKeyRef.current)
-                : ""
-            }
-            onNavigateToFoodCostDay={(dayNumber) => {
-              setRequestedFoodCostDay(dayNumber);
-              setActivePlanningDay(dayNumber);
-              setActiveTab("foodcost");
-              window.scrollTo({ top: 0, behavior: "smooth" });
-            }}
-            {...sharedDatabasePanelProps}
           />
         )}
 
@@ -11010,6 +11020,7 @@ export default function App() {
                 onConsumedOpenBackupSetup={() => setOpenBackupSetupInAdmin(false)}
                 onBackupDbConfigChanged={() => void refreshBackupDbPublicStatus()}
                 onRetryPrimarySync={handleRetryPrimarySync}
+                onSyncAllToNeon={handleSyncAllToNeon}
               />
             )}
           </>
@@ -11800,7 +11811,7 @@ export default function App() {
                             4. Jika Penyimpanan Utama Limit Kuota
                           </div>
                           <p className="text-[11px] text-slate-600 leading-relaxed">
-                            Aplikasi otomatis mengalihkan penyimpanan ke database Neon Console agar inputan tidak hilang. Admin dapat memeriksa koneksi Neon melalui menu Setup Database.
+                            Aplikasi otomatis menyimpan setiap perubahan langsung ke database Neon Console dari masing-masing panel. Admin dapat mengelola akun &amp; koneksi Neon melalui Panel Admin.
                           </p>
                         </div>
                       </div>
@@ -11837,13 +11848,14 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setShowSaveGuideModal(false);
-                      setActiveTab("database");
+                      setOpenBackupSetupInAdmin(true);
+                      setActiveTab("admin");
                       window.scrollTo({ top: 0, behavior: "smooth" });
                     }}
                     className="px-3 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
                   >
                     <Database className="w-3.5 h-3.5 shrink-0" />
-                    <span>Atur DB Cadangan</span>
+                    <span>Kelola Neon &amp; Akun</span>
                   </button>
                 )}
               </div>

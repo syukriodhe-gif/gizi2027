@@ -667,18 +667,29 @@ const resolveAccessRequestNotification = (uid?: string, email?: string) => {
   }
 };
 
+const readFirebaseAppletConfigFile = (): Record<string, any> | null => {
+  const candidates = [
+    path.resolve(__dirname, "firebase-applet-config.json"),
+    path.resolve(process.cwd(), "firebase-applet-config.json"),
+  ];
+  for (const cfgPath of candidates) {
+    try {
+      if (fs.existsSync(cfgPath)) {
+        const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch {}
+  }
+  return null;
+};
+
 const getFirebaseWebApiKey = (): string => {
   const envKey = String(
     process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || ""
   ).trim();
   if (envKey) return envKey;
-  try {
-    const cfgPath = path.resolve(__dirname, "firebase-applet-config.json");
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-      if (typeof parsed?.apiKey === "string") return parsed.apiKey.trim();
-    }
-  } catch {}
+  const parsed = readFirebaseAppletConfigFile();
+  if (typeof parsed?.apiKey === "string") return parsed.apiKey.trim();
   return "";
 };
 
@@ -2906,14 +2917,11 @@ const verifiedAdminRoleCache = new Map<string, { isAdmin: boolean; expiresAt: nu
 const getFirebaseProjectConfig = (): { projectId: string; databaseId: string } => {
   let fileProjectId = "";
   let fileDatabaseId = "(default)";
-  try {
-    const cfgPath = path.resolve(__dirname, "firebase-applet-config.json");
-    if (fs.existsSync(cfgPath)) {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-      fileProjectId = String(parsed?.projectId || "").trim();
-      fileDatabaseId = String(parsed?.firestoreDatabaseId || "(default)").trim() || "(default)";
-    }
-  } catch {}
+  const parsed = readFirebaseAppletConfigFile();
+  if (parsed) {
+    fileProjectId = String(parsed?.projectId || "").trim();
+    fileDatabaseId = String(parsed?.firestoreDatabaseId || "(default)").trim() || "(default)";
+  }
   const envProjectId = String(
     process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || ""
   ).trim();
@@ -4298,7 +4306,9 @@ const sanitizeRealtimeDevice = (raw: Record<string, any>, observedIp: string): R
   };
 };
 
-async function startServer() {
+export async function createApp(options?: {
+  serverless?: boolean;
+}): Promise<express.Express> {
   loadRealtimeCacheFromDisk();
   loadUserBackupsFromDisk();
   loadAuditLogsFromDisk();
@@ -7515,7 +7525,11 @@ async function startServer() {
     });
   });
 
-  // Mount Vite middleware in development or serve static dist in production
+  // Mount Vite middleware in development or serve static dist in production (skip in serverless)
+  if (options?.serverless) {
+    return app;
+  }
+
   const isProduction = process.env.NODE_ENV === "production";
   let viteServer: { middlewares: express.RequestHandler; close: () => Promise<void> } | null = null;
   let viteReadyError: Error | null = null;
@@ -7599,9 +7613,21 @@ async function startServer() {
 
   process.once("SIGTERM", shutdownGracefully);
   process.once("SIGINT", shutdownGracefully);
+  return app;
 }
 
-startServer().catch((err) => {
-  console.error("[SISPERMBG] Gagal menjalankan server:", err);
-  process.exit(1);
-});
+let cachedServerlessAppPromise: Promise<express.Express> | null = null;
+
+export function getServerlessApp(): Promise<express.Express> {
+  if (!cachedServerlessAppPromise) {
+    cachedServerlessAppPromise = createApp({ serverless: true });
+  }
+  return cachedServerlessAppPromise;
+}
+
+if (!process.env.VERCEL && process.env.DISABLE_AUTO_LISTEN !== "true") {
+  createApp({ serverless: false }).catch((err) => {
+    console.error("[SISPERMBG] Gagal menjalankan server:", err);
+    process.exit(1);
+  });
+}

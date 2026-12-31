@@ -95,7 +95,6 @@ import {
   UserWorkspaceSnapshot,
   WORKSPACE_SCHEMA_VERSION,
 } from "../lib/workspaceBackup.ts";
-import SpreadsheetUserSyncCard from "./SpreadsheetUserSyncCard.tsx";
 import BackupDatabaseSetupModal from "./BackupDatabaseSetupModal.tsx";
 
 const ADMIN_EMPTY_PROFILE_FALLBACK: SPPGProfile = {
@@ -3073,25 +3072,6 @@ export default function AdminPanel({
     }
   };
 
-  // Merge imported users from Google Sheets directly into view
-  const handleUsersImportedFromSheet = useCallback(
-    (importedUsers: any[]) => {
-      if (!importedUsers.length) return;
-      importedUsers.forEach((u) => {
-        if (u.email) {
-          const clean = String(u.email).toLowerCase().trim();
-          removeDeletedTenantEmail(clean);
-          pendingDeletedEmailsRef.current.delete(clean);
-        }
-      });
-      hubUsersRef.current = mergeDeduplicatedUsers({
-        authoritative: [...importedUsers, ...hubUsersRef.current],
-      });
-      recomputeUsers();
-    },
-    [recomputeUsers]
-  );
-
   // Live parsed preview for Firebase Authentication account import modal
   const parsedAddAuthSummary = useMemo(
     () => parseFirebaseAuthUsersInput(addAuthRawText),
@@ -5467,12 +5447,6 @@ export default function AdminPanel({
                 </div>
               )}
             </section>
-
-            {/* DATABASE SPREADSHEET ADMIN */}
-            <SpreadsheetUserSyncCard
-              users={users}
-              onUsersImportedFromSheet={handleUsersImportedFromSheet}
-            />
 
             {/* REAL-TIME MULTI-DEVICE REGISTRY */}
             <section className="bg-white rounded-xl border border-slate-200 overflow-hidden">

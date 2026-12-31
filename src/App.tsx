@@ -1086,14 +1086,6 @@ export default function App() {
     latestStateValuesRef.current.handbookCover = next;
     persistDurableDirtyKey(userUidRef.current, "handbookCover", next);
     setHandbookCover(next);
-    if (userUidRef.current && !isDemoUserRef.current) {
-      setTimeout(() => {
-        void flushPendingWorkspaceWritesRef.current?.({
-          forceKeys: ["handbookCover"],
-          targetPanels: ["gizi"],
-        });
-      }, 0);
-    }
   }, [persistDurableDirtyKey]);
 
   const userHasCustomLeftLogoRef = React.useRef<boolean>(false);
@@ -2674,16 +2666,9 @@ export default function App() {
                 anyCloudErrors
                   ? "Pemulihan Lokal Aktif (Awan Terkendala)"
                   : needsCloudReupload
-                  ? "Data Dipulihkan & Menyinkronkan..."
-                  : "Tersimpan Atomis · Awan Aktif"
+                  ? "Belum Disinkron · Klik Sinkronisasi"
+                  : "Tersinkron"
               );
-              if (needsCloudReupload) {
-                setTimeout(() => {
-                  if (!cancelled) {
-                    void flushPendingWorkspaceWritesRef.current?.({ forceKeys: cleanDirtyList });
-                  }
-                }, 200);
-              }
             }
           }
         } catch (error) {
@@ -3466,28 +3451,11 @@ export default function App() {
             if (!mirrorRes.ok || (anyServerDbConfigured && (!neonOk || !sbOk))) {
               mirrorSettledOk = false;
               mirrorSettledLabel =
-                mirrorRes.neonServerConfigured && !neonOk && mirrorRes.supabaseServerConfigured && !sbOk
-                  ? "Menyinkronkan Ulang Neon & Supabase..."
-                  : mirrorRes.neonServerConfigured && !neonOk
-                    ? "Menyinkronkan Ulang ke Neon..."
-                    : mirrorRes.supabaseServerConfigured && !sbOk
-                      ? "Menyinkronkan Ulang ke Supabase..."
-                      : !anyServerDbConfigured
-                        ? "Tersimpan Awan · Neon/Supabase Belum Diset"
-                        : "Menyinkronkan Ulang ke Server...";
+                !anyServerDbConfigured
+                  ? "Tersimpan di Aplikasi · DB Belum Diset"
+                  : "Gagal Sinkron · Klik Sinkronisasi";
               if (pendingDirtyKeysRef.current.size === 0) {
                 setCloudStatusMessage(mirrorSettledLabel);
-              }
-              if (
-                anyServerDbConfigured &&
-                !opts?.keepalive &&
-                (typeof navigator === "undefined" || navigator.onLine !== false) &&
-                !retrySyncTimerRef.current
-              ) {
-                retrySyncTimerRef.current = setTimeout(() => {
-                  retrySyncTimerRef.current = null;
-                  void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
-                }, 2500);
               }
             }
           })
@@ -3721,37 +3689,19 @@ export default function App() {
                 ? "Tersimpan di Supabase"
                 : "Menunggu Konfigurasi Neon / Supabase";
           setCloudStatusMessage(`${triggerPrefix} · ${targetLabel}`);
-          if (retrySyncTimerRef.current) clearTimeout(retrySyncTimerRef.current);
-          if (backupDbStatus.autoBackfillPrimary !== false) {
-            retrySyncTimerRef.current = setTimeout(() => {
-              if (
-                pendingPrimaryBackfillKeysRef.current.size > 0 &&
-                (typeof navigator === "undefined" || navigator.onLine !== false)
-              ) {
-                void flushPendingWorkspaceWritesRef.current?.({
-                  forceKeys: Array.from(pendingPrimaryBackfillKeysRef.current),
-                }).catch(() => {});
-              }
-            }, 305_000);
+          if (retrySyncTimerRef.current) {
+            clearTimeout(retrySyncTimerRef.current);
+            retrySyncTimerRef.current = null;
           }
           return true;
         }
       }
 
-      setCloudStatusMessage("Menunggu Sinkron Awan (Lokal Aman)");
-      const backoffScheduleMs = [1500, 3000, 6000, 12000, 20000];
-      const delayMs =
-        backoffScheduleMs[Math.min(retryAttemptRef.current, backoffScheduleMs.length - 1)];
-      retryAttemptRef.current = Math.min(retryAttemptRef.current + 1, backoffScheduleMs.length - 1);
-      if (retrySyncTimerRef.current) clearTimeout(retrySyncTimerRef.current);
-      retrySyncTimerRef.current = setTimeout(() => {
-        if (
-          pendingDirtyKeysRef.current.size > 0 &&
-          (typeof navigator === "undefined" || navigator.onLine !== false)
-        ) {
-          void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
-        }
-      }, delayMs);
+      setCloudStatusMessage("Belum Disinkron · Klik Sinkronisasi");
+      if (retrySyncTimerRef.current) {
+        clearTimeout(retrySyncTimerRef.current);
+        retrySyncTimerRef.current = null;
+      }
       return false;
       } finally {
         isFlushInFlightRef.current = false;
@@ -3834,70 +3784,23 @@ export default function App() {
     if (lastBaselineUidRef.current === user.uid && syncedBaselineRef.current[key] === serialized) {
       return null;
     }
-    // Always protect edited data locally & in IndexedDB even before Cloud access is ready or while offline
+    // Protect edited data locally in memory & IndexedDB without auto-syncing to cloud.
+    // Data will be pushed to the database & saved snapshot when the user clicks "Sinkronisasi".
     pendingDirtyKeysRef.current.add(key);
     syncPendingDirtyListState();
     markCloudCommitPending([key]);
     markLocalKeysDirtySync(user.uid, [key]);
     void saveDurableStateEntry(user.uid, key, value, true);
-    if (!canAutoSyncCloud || lastBaselineUidRef.current !== user.uid) {
-      setCloudStatusMessage("Tersimpan Lokal · Menunggu Awan");
-      return null;
-    }
-    atomicBatchQueueRef.current.add(key);
-    setCloudStatusMessage("Menyimpan Perubahan...");
-    if (atomicBatchTimerRef.current) clearTimeout(atomicBatchTimerRef.current);
-    atomicBatchTimerRef.current = setTimeout(() => {
+    if (atomicBatchTimerRef.current) {
+      clearTimeout(atomicBatchTimerRef.current);
       atomicBatchTimerRef.current = null;
-      void flushPendingWorkspaceWritesRef.current?.();
-    }, 80);
+    }
+    setCloudStatusMessage("Belum Disinkron · Klik Sinkronisasi");
     return null;
   };
 
-  useEffect(() => {
-    if (!canAutoSyncCloud || !user?.uid || loadedCloudUid !== user.uid) return;
-    if (pendingDirtyKeysRef.current.size === 0 && pendingDirtyKeyList.length === 0) return;
-
-    const triggerAutoFlush = async (forceTokenCheck = false) => {
-      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-      if (cloudCommitState?.authExpired) {
-        const now = Date.now();
-        if (!forceTokenCheck && now - lastAutoTokenRefreshAtRef.current < 30_000) return;
-        lastAutoTokenRefreshAtRef.current = now;
-        const freshTok = await refreshFirebaseSessionIfNeeded(true).catch(() => null);
-        if (!freshTok) return;
-        clearCloudCommitAuthExpired();
-      }
-      if (pendingDirtyKeysRef.current.size > 0) {
-        void flushPendingWorkspaceWritesRef.current?.().catch(() => {});
-      }
-    };
-
-    const onTriggerEvent = () => {
-      void triggerAutoFlush(true);
-    };
-
-    // Kick off immediately on hydration/pending change
-    const initTimer = setTimeout(() => void triggerAutoFlush(false), 120);
-    // Keep retrying automatically every 2.5s until all pending parts are cleanly saved
-    const heartbeat = setInterval(() => void triggerAutoFlush(false), 2500);
-    window.addEventListener("online", onTriggerEvent);
-    window.addEventListener("focus", onTriggerEvent);
-
-    return () => {
-      clearTimeout(initTimer);
-      clearInterval(heartbeat);
-      window.removeEventListener("online", onTriggerEvent);
-      window.removeEventListener("focus", onTriggerEvent);
-    };
-  }, [
-    canAutoSyncCloud,
-    user?.uid,
-    loadedCloudUid,
-    pendingDirtyKeyList.length,
-    cloudCommitState?.authExpired,
-    clearCloudCommitAuthExpired,
-  ]);
+  // Manual sync mode: do not run automatic background cloud flushes on edit/focus/interval.
+  // Users trigger database + app storage sync explicitly via the "Sinkronisasi" button.
 
   const memoizedWorkspaceSnapshot = useMemo(() => {
     if (activeTab !== "arsip") return undefined;
@@ -4935,9 +4838,7 @@ export default function App() {
         syncPendingDirtyListState();
         markCloudCommitPending(dirtyKeys);
       }
-      if (canAutoSyncCloud) {
-        void flushPendingWorkspaceWrites({ keepalive: true });
-      }
+      // Manual sync mode: changes remain safely saved in local storage & IndexedDB on tab hide/exit.
     };
 
     const onVisibilityChange = () => {
@@ -4972,9 +4873,7 @@ export default function App() {
         if (fbTok && cloudCommitState?.authExpired) {
           clearCloudCommitAuthExpired();
         }
-        if (pendingDirtyKeysRef.current.size > 0) {
-          void flushPendingWorkspaceWrites();
-        } else {
+        if (pendingDirtyKeysRef.current.size === 0) {
           void refreshBackupDbPublicStatus();
           void checkRemoteSyncOnResume();
         }
@@ -11275,16 +11174,17 @@ export default function App() {
           </>
       </main>
 
-      {/* MOBILE & TABLET BOTTOM THUMB BAR (FIXED <= 56PX, 5 CLEAR THUMB SLOTS) */}
+      {/* MOBILE & TABLET BOTTOM THUMB BAR (FIXED <= 56PX, 6 CLEAR THUMB SLOTS) */}
       <nav
         aria-label="Navigasi cepat mobile dan tablet"
-        className="xl:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 shadow-[0_-4px_12px_-4px_rgba(15,23,42,0.08)] no-print"
+        className="xl:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6 shadow-[0_-4px_12px_-4px_rgba(15,23,42,0.08)] no-print"
       >
         {[
-          { id: "dashboard", label: "Dasbor", icon: Layers },
-          { id: "penerima", label: "PM", icon: Users },
-          { id: "menu", label: "Menu", icon: Utensils },
-          { id: "notalogistik", label: "PO Bahan", icon: FileText },
+          { id: "dashboard", label: "Dasbor", ariaLabel: "Dashboard and Output", icon: Layers },
+          { id: "penerima", label: "PM", ariaLabel: "Penerima Manfaat", icon: Users },
+          { id: "menu", label: "Menu", ariaLabel: "Master Menu", icon: Utensils },
+          { id: "foodcost", label: "Food Cost", ariaLabel: "Nilai Gizi & Food Cost", icon: DollarSign },
+          { id: "notalogistik", label: "PO Bahan", ariaLabel: "PO Bahan", icon: FileText },
         ].map((item) => {
           const ItemIcon = item.icon;
           const isCurrent = activeTab === item.id && !isMobileMenuOpen;
@@ -11293,14 +11193,16 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => handleSelectNavTab(item.id)}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition cursor-pointer ${
+              title={item.ariaLabel}
+              aria-label={item.ariaLabel}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[9.5px] sm:text-[10px] font-bold transition cursor-pointer ${
                 isCurrent
                   ? "text-indigo-600 bg-indigo-50/70"
                   : "text-slate-500 hover:text-slate-900"
               }`}
             >
               <ItemIcon className={`w-4 h-4 ${isCurrent ? "text-indigo-600" : "text-slate-500"}`} />
-              <span className="truncate max-w-full px-1">{item.label}</span>
+              <span className="truncate max-w-full px-0.5 leading-tight">{item.label}</span>
             </button>
           );
         })}
@@ -11308,15 +11210,15 @@ export default function App() {
         <button
           type="button"
           onClick={() => setIsMobileMenuOpen(true)}
-          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition cursor-pointer ${
+          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[9.5px] sm:text-[10px] font-bold transition cursor-pointer ${
             isMobileMenuOpen ||
-            !["dashboard", "penerima", "menu", "notalogistik"].includes(activeTab)
+            !["dashboard", "penerima", "menu", "foodcost", "notalogistik"].includes(activeTab)
               ? "text-indigo-600 bg-indigo-50/70"
               : "text-slate-500 hover:text-slate-900"
           }`}
         >
           <Menu className="w-4 h-4" />
-          <span className="truncate max-w-full px-1">Semua</span>
+          <span className="truncate max-w-full px-0.5 leading-tight">Semua</span>
         </button>
       </nav>
 

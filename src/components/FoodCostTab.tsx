@@ -89,7 +89,6 @@ import {
 } from "../lib/workspaceBackup";
 import WordDownloadControl, { WordOrientation, WordPaperSize } from "./WordDownloadControl";
 import UniformWorkingDayPanel from "./UniformWorkingDayPanel";
-import FoodCostAkg2025Panel, { Akg2025TableInput } from "./FoodCostAkg2025Panel";
 import {
   FoodCostTableExportBlock,
   generateFoodCostDocxBlob,
@@ -7952,106 +7951,6 @@ export default function FoodCostTab({
               </div>
             </div>
           </div>
-
-          {/* Panel Indikator Kecukupan Zat Gizi Harian Real-Time (Standar AKG 2025) */}
-          {appliedConfig.confirmed && (() => {
-            const akgPanelTables: Akg2025TableInput[] = [];
-            if (isPerKategoriMode) {
-              resolvedCategoryEntries.forEach((entry) => {
-                const c = categoryCalcResultsMap[entry.id];
-                const items = c?.items || [];
-                const resolvedType = entry.akgType || getDefaultAkgTypeForGroup(entry.sasaranIds, entry.porsi);
-                const fallbackCustom = entry.porsi === "besar" ? customBesar : customKecil;
-                akgPanelTables.push({
-                  id: `cat_${entry.id}`,
-                  domId: `fc-block-cat_${entry.id}`,
-                  title: entry.title,
-                  porsi: entry.porsi,
-                  pmCount: c?.pmCount || 0,
-                  ingredientCount: items.length,
-                  akgType: resolvedType,
-                  sums: {
-                    energi: items.reduce((s, b) => s + b.energi, 0),
-                    protein: items.reduce((s, b) => s + b.protein, 0),
-                    lemak: items.reduce((s, b) => s + b.lemak, 0),
-                    kh: items.reduce((s, b) => s + b.kh, 0),
-                    serat: items.reduce((s, b) => s + b.serat, 0),
-                  },
-                  customTargets: entry.customAkgValues || fallbackCustom,
-                });
-              });
-            } else {
-              if (includeKecilInDashboard) {
-                const items = results.porsiKecilItems || [];
-                akgPanelTables.push({
-                  id: "kecil",
-                  domId: "fc-block-kecil",
-                  title: "Porsi Kecil",
-                  porsi: "kecil",
-                  pmCount: pmKecil,
-                  ingredientCount: items.length,
-                  akgType: kecilAkgType,
-                  sums: {
-                    energi: items.reduce((s, b) => s + b.energi, 0),
-                    protein: items.reduce((s, b) => s + b.protein, 0),
-                    lemak: items.reduce((s, b) => s + b.lemak, 0),
-                    kh: items.reduce((s, b) => s + b.kh, 0),
-                    serat: items.reduce((s, b) => s + b.serat, 0),
-                  },
-                  customTargets: customKecil,
-                });
-              }
-              if (includeBesarInDashboard) {
-                const items = results.porsiBesarItems || [];
-                akgPanelTables.push({
-                  id: "besar",
-                  domId: "fc-block-besar",
-                  title: "Porsi Besar",
-                  porsi: "besar",
-                  pmCount: pmBesar,
-                  ingredientCount: items.length,
-                  akgType: besarAkgType,
-                  sums: {
-                    energi: items.reduce((s, b) => s + b.energi, 0),
-                    protein: items.reduce((s, b) => s + b.protein, 0),
-                    lemak: items.reduce((s, b) => s + b.lemak, 0),
-                    kh: items.reduce((s, b) => s + b.kh, 0),
-                    serat: items.reduce((s, b) => s + b.serat, 0),
-                  },
-                  customTargets: customBesar,
-                });
-              }
-            }
-            (activeCustomTables || []).forEach((t) => {
-              const sums = getCustomTableSums(t);
-              const fallbackCustom = t.porsi === "besar" ? customBesar : customKecil;
-              akgPanelTables.push({
-                id: `custom_${t.id}`,
-                domId: `fc-block-custom_${t.id}`,
-                title: t.namaTabel || (t.porsi === "besar" ? "Porsi Besar Kustom" : "Porsi Kecil Kustom"),
-                porsi: t.porsi,
-                pmCount: Number(t.pmCount) || 0,
-                ingredientCount: sums.items.length,
-                akgType: t.akgType || (t.porsi === "besar" ? "sd_besar" : "sd_kecil"),
-                sums: {
-                  energi: sums.energi,
-                  protein: sums.protein,
-                  lemak: sums.lemak,
-                  kh: sums.kh,
-                  serat: sums.serat,
-                },
-                customTargets: t.customAkgValues || fallbackCustom,
-              });
-            });
-
-            return (
-              <FoodCostAkg2025Panel
-                tables={akgPanelTables}
-                dayLabel={`Hari Ke-${selectedDay}`}
-                dateLabel={rawDateStr ? currentCalendarDate : undefined}
-              />
-            );
-          })()}
 
           <div id="fc-tables-container" className="space-y-6">
             {/* Persistent Clipboard Banner for Quick Copy & Paste */}

@@ -2229,7 +2229,7 @@ export default function MasterMenuTab({
       <div
         className={`${
           viewMode === "cards" ? "hidden print:block" : "block"
-        } bg-slate-100/80 p-3 sm:p-5 rounded-2xl border border-slate-300 overflow-x-auto print:bg-white print:p-0 print:border-none`}
+        } bg-slate-100/80 p-2.5 sm:p-5 rounded-xl sm:rounded-2xl border border-slate-300 responsive-scroll-x print:bg-white print:p-0 print:border-none`}
       >
         <div
           id="print-area-master-menu"

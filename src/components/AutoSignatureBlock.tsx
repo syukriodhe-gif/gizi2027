@@ -279,7 +279,7 @@ export default function AutoSignatureBlock({
       : signers.length === 2
       ? "grid grid-cols-2 gap-8"
       : signers.length === 3
-      ? "grid grid-cols-3 gap-4"
+      ? "grid grid-cols-1 sm:grid-cols-3 print:grid-cols-3 gap-4"
       : signers.length === 4
       ? "grid grid-cols-2 sm:grid-cols-4 gap-3"
       : "grid grid-cols-2 sm:grid-cols-3 gap-x-5 gap-y-6";

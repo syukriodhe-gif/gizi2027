@@ -5341,7 +5341,7 @@ export default function IkssMenuTab({
       {/* SUB-VIEW A: IKSS NILAI GIZI                                       */}
       {/* ================================================================= */}
       {subView === "nilai_gizi" && (
-        <div className="bg-white rounded-xl sm:rounded-2xl border border-slate-200 shadow-xs overflow-x-auto p-2.5 sm:p-6">
+        <div className="bg-white rounded-xl sm:rounded-2xl border border-slate-200 shadow-xs responsive-scroll-x p-2.5 sm:p-5 lg:p-6">
           <div
             id="print-area-ikss-gizi"
             className="w-full min-w-[780px] bg-white text-black"
@@ -6767,9 +6767,9 @@ export default function IkssMenuTab({
           )}
 
           {/* OFFICIAL PRINTABLE IKSS FOTO MENU TABLES (MULTI-WORKSHEET BY KELOMPOK SASARAN) */}
-          <div className="bg-white rounded-xl sm:rounded-2xl border border-slate-200 shadow-xs overflow-x-auto p-2.5 sm:p-6">
+          <div className="bg-white rounded-xl sm:rounded-2xl border border-slate-200 shadow-xs responsive-scroll-x p-2.5 sm:p-5 lg:p-6">
             {photoViewMode === "kartu" && (
-              <div className="mb-3 pb-2 border-b border-slate-100 flex items-center justify-between no-print">
+              <div className="mb-3 pb-2 border-b border-slate-100 flex flex-wrap items-center justify-between gap-1.5 no-print">
                 <span className="text-xs font-bold text-slate-700">
                   Pratinjau Lembar Resmi IKSS Foto Menu ({worksheetsComputed.length} Kelompok Sasaran — Siap Cetak / PDF)
                 </span>

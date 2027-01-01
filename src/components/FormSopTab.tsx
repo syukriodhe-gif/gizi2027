@@ -7955,7 +7955,7 @@ export default function FormSopTab({
       </div>
 
       {/* UNIFIED MULTI-WORKSHEET PRINTABLE CANVAS */}
-      <div className="bg-slate-100/80 p-2 sm:p-6 rounded-xl sm:rounded-2xl border border-slate-200 overflow-x-auto print:bg-transparent print:p-0 print:border-none">
+      <div className="bg-slate-100/80 p-2 sm:p-5 lg:p-6 rounded-xl sm:rounded-2xl border border-slate-200 responsive-scroll-x print:bg-transparent print:p-0 print:border-none">
         <div
           id="print-area-sop-active"
           className="bg-white mx-auto w-full max-w-[297mm] min-w-[680px] p-3 sm:p-8 border border-slate-300 shadow-xs print:border-none print:shadow-none print:p-0 text-black"

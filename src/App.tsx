@@ -8107,13 +8107,13 @@ export default function App() {
     );
 
     return (
-      <div className="min-h-screen bg-[#F1F3F9] text-slate-700 flex items-center justify-center p-4 md:p-8 font-sans">
-        <div className="w-full max-w-5xl bg-white rounded-3xl shadow-xl flex flex-col md:flex-row overflow-hidden border border-slate-200/90">
+      <div className="min-h-dvh-safe bg-[#F1F3F9] text-slate-700 flex items-center justify-center p-3 sm:p-6 md:p-8 pt-safe pb-safe font-sans">
+        <div className="w-full max-w-5xl bg-white rounded-2xl sm:rounded-3xl shadow-xl flex flex-col md:flex-row overflow-hidden border border-slate-200/90">
           
           {/* LEFT COLUMN: Branded Navy Banner with Synced Global Admin Logo */}
-          <div className="w-full md:w-[410px] shrink-0 bg-[#112461] bg-gradient-to-b from-[#112461] via-[#0E1E52] to-[#0A153A] text-white p-8 md:p-10 flex flex-col justify-between min-h-[420px] md:min-h-[600px] relative items-center text-center">
+          <div className="w-full md:w-[340px] lg:w-[410px] shrink-0 bg-[#112461] bg-gradient-to-b from-[#112461] via-[#0E1E52] to-[#0A153A] text-white p-6 sm:p-8 md:p-10 flex flex-col justify-between min-h-[240px] sm:min-h-[300px] md:min-h-[580px] relative items-center text-center">
             <div className="flex flex-col items-center gap-3 w-full">
-              <div className="relative shrink-0 w-24 h-24 rounded-full overflow-hidden border-2 border-emerald-400 shadow-lg bg-white flex items-center justify-center">
+              <div className="relative shrink-0 w-16 h-16 sm:w-20 sm:h-20 md:w-24 md:h-24 rounded-full overflow-hidden border-2 border-emerald-400 shadow-lg bg-white flex items-center justify-center">
                 <img
                   src={globalAppLogo || DEFAULT_FALLBACK_LOGO}
                   alt="Logo GiziSync"
@@ -8838,9 +8838,10 @@ export default function App() {
   };
 
   return (
-    <div id="sisper-app-root" className="min-h-screen bg-slate-50 text-slate-800 font-sans flex flex-col overflow-x-clip pb-16 xl:pb-0">
-      {/* MOBILE & TABLET COMPACT TOP BAR (SINGLE ROW, <= 48PX, NO CLUTTER) */}
-      <div className="xl:hidden sticky top-0 z-40 h-12 bg-white/95 backdrop-blur-md border-b border-slate-200 px-2.5 sm:px-4 flex items-center justify-between gap-2 shadow-2xs no-print">
+    <div id="sisper-app-root" className="min-h-dvh-safe bg-slate-50 text-slate-800 font-sans flex flex-col overflow-x-clip pb-[calc(4.25rem+env(safe-area-inset-bottom,0px))] md:pb-4 xl:pb-0">
+      {/* MOBILE & TABLET COMPACT TOP BAR (SAFE-AREA AWARE + TABLET QUICK NAV STRIP) */}
+      <div className="xl:hidden sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200 pt-safe shadow-2xs no-print">
+      <div className="h-12 px-2.5 sm:px-4 md:px-5 flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setIsMobileMenuOpen(true)}
@@ -8899,17 +8900,44 @@ export default function App() {
         </div>
       </div>
 
+      {/* TABLET (md..xl) HORIZONTAL ONE-TAP NAVIGATION STRIP */}
+      <nav
+        aria-label="Navigasi tablet"
+        className="hidden md:flex xl:hidden items-center gap-1 overflow-x-auto no-scrollbar border-t border-slate-100 bg-slate-50/90 px-4 py-1.5"
+      >
+        {navTabItems.map((tab) => {
+          const TabIcon = tab.icon;
+          const isCurrent = activeTab === tab.id;
+          return (
+            <button
+              key={`tablet-${tab.id}`}
+              type="button"
+              onClick={() => handleSelectNavTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[36px] rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition cursor-pointer ${
+                isCurrent
+                  ? "bg-white text-indigo-700 shadow-xs border border-indigo-200"
+                  : "text-slate-600 hover:bg-white/80 hover:text-slate-900 border border-transparent"
+              }`}
+            >
+              <TabIcon className={`w-3.5 h-3.5 shrink-0 ${isCurrent ? "text-indigo-600" : tab.color}`} />
+              <span>{tab.shortLabel || tab.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+      </div>
+
       {/* DESKTOP HEADER BANNER */}
-      <header className="hidden xl:block bg-gradient-to-r from-indigo-900 via-indigo-950 to-slate-900 text-white shadow-md py-5 px-6 shrink-0 relative z-50 no-print">
+      <header className="hidden xl:block bg-gradient-to-r from-indigo-900 via-indigo-950 to-slate-900 text-white shadow-md py-3.5 2xl:py-5 px-6 shrink-0 relative z-50 no-print">
         {/* Abstract design elements to express high craftsmanship */}
         <div className="absolute inset-0 overflow-hidden pointer-events-none">
           <div className="absolute right-0 top-0 w-80 h-80 bg-indigo-500/10 rounded-full blur-3xl"></div>
           <div className="absolute left-1/3 bottom-0 w-64 h-64 bg-emerald-500/5 rounded-full blur-2xl"></div>
         </div>
         
-        <div className="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-5 relative z-10">
+        <div className="max-w-7xl 2xl:max-w-[1680px] mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4 relative z-10">
           <div className="flex items-center gap-3.5">
-            <div className={`relative shrink-0 w-24 h-24 rounded-full overflow-hidden border-2 border-emerald-400 shadow-lg bg-white ${isAdminUser ? "group cursor-pointer" : ""}`}>
+            <div className={`relative shrink-0 w-16 h-16 2xl:w-20 2xl:h-20 rounded-full overflow-hidden border-2 border-emerald-400 shadow-lg bg-white ${isAdminUser ? "group cursor-pointer" : ""}`}>
               <img
                 src={globalAppLogo || DEFAULT_FALLBACK_LOGO}
                 alt="Logo Aplikasi SISPERMBG"
@@ -9020,7 +9048,7 @@ export default function App() {
 
       {/* DESKTOP STICKY NAVIGATION & CONTEXT BAR */}
       <section className="hidden xl:block bg-white border-b border-slate-200 py-2.5 px-6 sticky top-0 z-40 shadow-sm shrink-0 no-print">
-        <div className="max-w-7xl mx-auto flex flex-col gap-2">
+        <div className="max-w-7xl 2xl:max-w-[1680px] mx-auto flex flex-col gap-2">
           
           {/* Main Navigation Tabs */}
           <nav className="w-full flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-2xl">
@@ -9133,12 +9161,12 @@ export default function App() {
       {/* ACTIVE SCREEN CONTENT */}
       <main
         key={user?.uid || "guest"}
-        className={`flex-grow w-full mx-auto overflow-y-auto ${
+        className={`flex-grow w-full mx-auto overflow-y-auto px-safe ${
           activeTab === "notalogistik" || activeTab === "ikss" || activeTab === "sop"
-            ? "max-w-full px-1.5 py-2 sm:p-3 xl:px-8 xl:py-6"
+            ? "max-w-full px-2.5 py-2.5 sm:px-4 sm:py-4 lg:px-6 xl:px-8 xl:py-6"
             : activeTab === "foodcost"
-            ? "max-w-[1600px] px-1.5 py-2 sm:p-3 xl:p-6"
-            : "max-w-7xl px-1.5 py-2 sm:p-3 xl:p-6"
+            ? "max-w-[1680px] px-2.5 py-2.5 sm:px-4 sm:py-4 lg:px-6 xl:p-6"
+            : "max-w-7xl 2xl:max-w-[1680px] px-2.5 py-2.5 sm:px-4 sm:py-4 lg:px-6 xl:p-6"
         }`}
       >
           <>
@@ -11022,17 +11050,16 @@ export default function App() {
           </>
       </main>
 
-      {/* MOBILE & TABLET BOTTOM THUMB BAR (FIXED <= 56PX, 6 CLEAR THUMB SLOTS) */}
+      {/* PHONE BOTTOM THUMB BAR (FIXED, SAFE-AREA AWARE, 5 ERGONOMIC >=48PX SLOTS) */}
       <nav
-        aria-label="Navigasi cepat mobile dan tablet"
-        className="xl:hidden fixed bottom-0 left-0 right-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6 shadow-[0_-4px_12px_-4px_rgba(15,23,42,0.08)] no-print"
+        aria-label="Navigasi cepat mobile"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 pb-safe bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-5 shadow-[0_-4px_12px_-4px_rgba(15,23,42,0.08)] no-print"
       >
         {[
           { id: "dashboard", label: "Dasbor", ariaLabel: "Dashboard and Output", icon: Layers },
           { id: "penerima", label: "PM", ariaLabel: "Penerima Manfaat", icon: Users },
           { id: "menu", label: "Menu", ariaLabel: "Master Menu", icon: Utensils },
           { id: "foodcost", label: "Food Cost", ariaLabel: "Nilai Gizi & Food Cost", icon: DollarSign },
-          { id: "notalogistik", label: "PO Bahan", ariaLabel: "PO Bahan", icon: FileText },
         ].map((item) => {
           const ItemIcon = item.icon;
           const isCurrent = activeTab === item.id && !isMobileMenuOpen;
@@ -11043,14 +11070,14 @@ export default function App() {
               onClick={() => handleSelectNavTab(item.id)}
               title={item.ariaLabel}
               aria-label={item.ariaLabel}
-              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[9.5px] sm:text-[10px] font-bold transition cursor-pointer ${
+              className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition cursor-pointer active:scale-95 ${
                 isCurrent
                   ? "text-indigo-600 bg-indigo-50/70"
                   : "text-slate-500 hover:text-slate-900"
               }`}
             >
-              <ItemIcon className={`w-4 h-4 ${isCurrent ? "text-indigo-600" : "text-slate-500"}`} />
-              <span className="truncate max-w-full px-0.5 leading-tight">{item.label}</span>
+              <ItemIcon className={`w-4.5 h-4.5 ${isCurrent ? "text-indigo-600" : "text-slate-500"}`} />
+              <span className="truncate max-w-full px-1 leading-tight">{item.label}</span>
             </button>
           );
         })}
@@ -11058,15 +11085,16 @@ export default function App() {
         <button
           type="button"
           onClick={() => setIsMobileMenuOpen(true)}
-          className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[9.5px] sm:text-[10px] font-bold transition cursor-pointer ${
+          aria-label="Buka semua menu"
+          className={`min-h-[54px] flex flex-col items-center justify-center gap-0.5 text-[10px] font-bold transition cursor-pointer active:scale-95 ${
             isMobileMenuOpen ||
-            !["dashboard", "penerima", "menu", "foodcost", "notalogistik"].includes(activeTab)
+            !["dashboard", "penerima", "menu", "foodcost"].includes(activeTab)
               ? "text-indigo-600 bg-indigo-50/70"
               : "text-slate-500 hover:text-slate-900"
           }`}
         >
-          <Menu className="w-4 h-4" />
-          <span className="truncate max-w-full px-0.5 leading-tight">Semua</span>
+          <Menu className="w-4.5 h-4.5" />
+          <span className="truncate max-w-full px-1 leading-tight">Semua</span>
         </button>
       </nav>
 
@@ -11076,9 +11104,9 @@ export default function App() {
           role="dialog"
           aria-modal="true"
           aria-label="Semua Menu Aplikasi"
-          className="xl:hidden fixed inset-0 z-50 bg-slate-50 flex flex-col no-print animate-in fade-in duration-150"
+          className="xl:hidden fixed inset-0 z-50 bg-slate-50 flex flex-col pb-safe no-print animate-in fade-in duration-150"
         >
-          <div className="bg-gradient-to-r from-indigo-900 via-indigo-950 to-slate-900 text-white px-4 py-3 flex items-center justify-between gap-3 shrink-0 shadow-sm">
+          <div className="bg-gradient-to-r from-indigo-900 via-indigo-950 to-slate-900 text-white px-4 pt-[calc(0.75rem+env(safe-area-inset-top,0px))] pb-3 flex items-center justify-between gap-3 shrink-0 shadow-sm">
             <div className="flex items-center gap-2.5 min-w-0">
               <img
                 src={globalAppLogo || DEFAULT_FALLBACK_LOGO}

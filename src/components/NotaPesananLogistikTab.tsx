@@ -3317,7 +3317,7 @@ export default function NotaPesananLogistikTab({
                 <label className="text-xs font-bold text-slate-600 block">
                   Isi Awal Lembaran
                 </label>
-                <div className="grid grid-cols-3 gap-2">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                   {[
                     { id: "blank" as const, label: "Kosong (Manual)" },
                     { id: "bahan_baku" as const, label: "Salin Bahan Baku" },
@@ -3327,7 +3327,7 @@ export default function NotaPesananLogistikTab({
                       key={opt.id}
                       type="button"
                       onClick={() => setNewSheetTemplate(opt.id)}
-                      className={`px-2 py-2 rounded-xl border text-[11px] font-bold transition cursor-pointer ${
+                      className={`px-3 py-2.5 min-h-[42px] rounded-xl border text-xs sm:text-[11px] font-bold transition cursor-pointer ${
                         newSheetTemplate === opt.id
                           ? "bg-orange-600 border-orange-600 text-white"
                           : "bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100"

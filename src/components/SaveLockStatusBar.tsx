@@ -250,7 +250,7 @@ export function SaveLockStatusBar({
   if (variant === "banner") {
     return (
       <div
-        className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 no-print ${
+        className={`rounded-xl border px-3 py-2 flex flex-wrap items-center justify-between gap-2 no-print ${
           isError || isAuthExpired
             ? "bg-rose-50/60 border-rose-200"
             : isPending
@@ -262,7 +262,7 @@ export function SaveLockStatusBar({
           {renderStatusBadge()}
           {renderLockBadge()}
         </div>
-        <div className="shrink-0">{renderSyncButton(true)}</div>
+        <div className="shrink-0 w-full sm:w-auto flex justify-end">{renderSyncButton(true)}</div>
       </div>
     );
   }

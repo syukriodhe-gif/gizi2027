@@ -1658,26 +1658,92 @@ export default function App() {
           ]);
           const loadOpts = { idToken };
 
-          const serverBackupPromise =
-            idToken && !isServerBackupEndpointUnavailable("/api/backup/user")
-              ? (() => {
-                  const ac = new AbortController();
-                  const t = setTimeout(() => ac.abort(), 3000);
-                  return fetch(`/api/backup/user?uid=${encodeURIComponent(user.uid)}`, {
-                    method: "GET",
-                    headers: { Authorization: `Bearer ${idToken}` },
-                    cache: "no-store",
-                    signal: ac.signal,
-                  })
-                    .then((r) => {
-                      const ct = r.headers.get("content-type") || "";
-                      return r.ok && ct.includes("application/json") ? r.json() : null;
-                    })
-                    .then((j) => (j?.ok && j?.backup?.workspace ? j.backup : null))
-                    .catch(() => null)
-                    .finally(() => clearTimeout(t));
-                })()
-              : Promise.resolve(null);
+          let serverBackupFailed = false;
+          const fetchServerBackupForLogin = async (): Promise<{
+            workspace?: UserWorkspaceSnapshot;
+            updatedAtMs?: number;
+          } | null> => {
+            if (!idToken) return null;
+            if (!isServerBackupEndpointUnavailable("/api/backup/user")) {
+              const ac = new AbortController();
+              const t = setTimeout(() => ac.abort(), 12000);
+              try {
+                const r = await fetch(`/api/backup/user?uid=${encodeURIComponent(user.uid)}`, {
+                  method: "GET",
+                  headers: { Authorization: `Bearer ${idToken}` },
+                  cache: "no-store",
+                  signal: ac.signal,
+                });
+                const ct = r.headers.get("content-type") || "";
+                if (r.ok && ct.includes("application/json")) {
+                  const j = await r.json().catch(() => null);
+                  if (j?.ok && j?.backup?.workspace && hasMeaningfulWorkspaceData(j.backup.workspace)) {
+                    return j.backup;
+                  }
+                  if (j?.neonTimedOut || (j?.neonServerConfigured && j?.neonPullOk === false)) {
+                    serverBackupFailed = true;
+                  }
+                } else if (!r.ok && r.status !== 404) {
+                  serverBackupFailed = true;
+                }
+              } catch {
+                serverBackupFailed = true;
+              } finally {
+                clearTimeout(t);
+              }
+            }
+            // Direct Neon fallback if /api/backup/user timed out or returned empty workspace
+            const acNeon = new AbortController();
+            const tNeon = setTimeout(() => acNeon.abort(), 12000);
+            try {
+              const nr = await fetch("/api/neon/load-workspace", {
+                method: "GET",
+                headers: { Authorization: `Bearer ${idToken}` },
+                cache: "no-store",
+                signal: acNeon.signal,
+              });
+              const nct = nr.headers.get("content-type") || "";
+              if (nr.ok && nct.includes("application/json")) {
+                const nj = await nr.json().catch(() => null);
+                if (nj?.ok && Array.isArray(nj.partitions) && nj.partitions.length > 0) {
+                  const parsedParts: StoragePartitionRecord[] = [];
+                  let maxNeonMs = 0;
+                  for (const p of nj.partitions) {
+                    const ts = Date.parse(String(p?.updatedAt || ""));
+                    if (Number.isFinite(ts) && ts > maxNeonMs) maxNeonMs = ts;
+                    try {
+                      parsedParts.push({
+                        partitionId: String(p.partitionId || ""),
+                        panel: p.panel,
+                        kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
+                        ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
+                        relativePath: "",
+                        data: typeof p.data === "string" ? JSON.parse(p.data) : p.data,
+                      });
+                    } catch {}
+                  }
+                  if (parsedParts.length > 0) {
+                    const ws = reassembleWorkspaceFromPartitions(parsedParts, {
+                      uid: user.uid,
+                      email: user.email || "",
+                      updatedAtMs: maxNeonMs || Date.now(),
+                    });
+                    if (hasMeaningfulWorkspaceData(ws)) {
+                      serverBackupFailed = false;
+                      return { workspace: ws, updatedAtMs: maxNeonMs || Date.now() };
+                    }
+                  }
+                }
+              }
+            } catch {
+              serverBackupFailed = true;
+            } finally {
+              clearTimeout(tNeon);
+            }
+            return null;
+          };
+
+          const serverBackupPromise = fetchServerBackupForLogin();
 
           const [
             partitionsRes,
@@ -2610,6 +2676,8 @@ export default function App() {
                 savedAtMs: serverWs?.updatedAtMs || Date.now(),
               });
               setCloudStatusMessage("Limit Penyimpanan Utama · Dipulihkan dari DB Cadangan");
+            } else if (!hasMeaningfulWorkspaceData(finalWorkspace) && (anyCloudErrors || serverBackupFailed)) {
+              setCloudStatusMessage("Koneksi Lambat · Ketuk Sinkronisasi untuk Memuat Data");
             } else {
               setCloudStatusMessage(
                 anyCloudErrors
@@ -2618,6 +2686,15 @@ export default function App() {
                   ? "Belum Disinkron · Klik Sinkronisasi"
                   : "Tersinkron"
               );
+            }
+            if (!hasMeaningfulWorkspaceData(finalWorkspace) && (anyCloudErrors || serverBackupFailed)) {
+              window.setTimeout(() => {
+                if (cancelled) return;
+                void pullRemoteStateKeysRef.current?.([], {
+                  forceAllPartitions: true,
+                  silent: false,
+                });
+              }, 3500);
             }
           }
         } catch (error) {
@@ -2798,6 +2875,33 @@ export default function App() {
   const lastRemoteMetaServerTimeRef = React.useRef<number>(0);
   const handledMetaNoncesRef = React.useRef<Set<string>>(new Set());
   const isPullingRemoteMetaRef = React.useRef<boolean>(false);
+  const lastPullDiagnosticsRef = React.useRef<{
+    hadRemoteData: boolean;
+    hadError: boolean;
+    updatedAny: boolean;
+    firestoreOk: boolean;
+    neonOk: boolean;
+  }>({
+    hadRemoteData: false,
+    hadError: false,
+    updatedAny: false,
+    firestoreOk: false,
+    neonOk: false,
+  });
+  const pullRemoteStateKeysRef = React.useRef<
+    | ((
+        keysToFetch: string[],
+        metaInfo?: {
+          metaNonce?: string;
+          updatedAtMs?: number;
+          serverTimeMs?: number;
+          silent?: boolean;
+          changedPartitions?: string[];
+          forceAllPartitions?: boolean;
+        }
+      ) => Promise<boolean>)
+    | null
+  >(null);
   const localVaultTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const serverBackupTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastAutoArchiveSignatureRef = React.useRef<string>("");
@@ -4204,26 +4308,196 @@ export default function App() {
       try {
         const sharedToken = await getActiveFirebaseIdToken(false).catch(() => null);
         const fetchedEntries: Array<{ key: string; data: any }> = [];
+        const fetchedKeySet = new Set<string>();
+        const pushFetchedEntry = (key: string, data: any) => {
+          if (data === undefined || data === null) return;
+          if (fetchedKeySet.has(key)) return;
+          fetchedKeySet.add(key);
+          fetchedEntries.push({ key, data });
+        };
+
+        let firestoreOk = false;
+        let neonOk = false;
+        let hadRemoteData = false;
+        let hadError = false;
         let pulledPartitionsRes: Awaited<ReturnType<typeof loadAllPartitionsFromCloud>> | null = null;
 
         if (metaInfo?.forceAllPartitions) {
           pulledPartitionsRes = await loadAllPartitionsFromCloud({ idToken: sharedToken });
+          firestoreOk = pulledPartitionsRes.status !== "error";
+          if (pulledPartitionsRes.status === "error") hadError = true;
         } else if (changedPartitionsList.length > 0) {
           const targetParts = Array.from(new Set(["panel_sppg", ...changedPartitionsList]));
-          pulledPartitionsRes = await loadSpecificPartitionsFromCloud(targetParts, {
+          const specificParts = await loadSpecificPartitionsFromCloud(targetParts, {
             idToken: sharedToken,
           });
+          pulledPartitionsRes = {
+            status: specificParts.length > 0 ? "found" : "empty",
+            partitions: specificParts,
+            maxUpdatedAtMs: 0,
+            rawSerializedById: {},
+          };
+          firestoreOk = true;
         }
 
-        if (pulledPartitionsRes && pulledPartitionsRes.partitions.length > 0) {
-          for (const [pid, ser] of Object.entries(pulledPartitionsRes.rawSerializedById)) {
+        const firestorePartsList = pulledPartitionsRes?.partitions || [];
+        if (firestorePartsList.length > 0) {
+          hadRemoteData = true;
+          for (const [pid, ser] of Object.entries(pulledPartitionsRes?.rawSerializedById || {})) {
             if (!pendingDirtyKeysRef.current.size) {
               syncedPartitionBaselineRef.current[pid] = ser;
             } else if (!syncedPartitionBaselineRef.current[pid]) {
               syncedPartitionBaselineRef.current[pid] = ser;
             }
           }
-          const partialSnap = reassembleWorkspaceFromPartitions(pulledPartitionsRes.partitions);
+        }
+
+        let mergedPartsForPull: StoragePartitionRecord[] = [...firestorePartsList];
+        const needsNeonPull = Boolean(
+          sharedToken &&
+            (metaInfo?.forceAllPartitions ||
+              firestorePartsList.length === 0 ||
+              pulledPartitionsRes?.status === "error")
+        );
+
+        if (needsNeonPull && sharedToken) {
+          let neonPartsLoaded: StoragePartitionRecord[] = [];
+          let backupWsLoaded: UserWorkspaceSnapshot | null = null;
+
+          // First try /api/neon/load-workspace directly (authoritative Neon PostgreSQL)
+          const acNeon = new AbortController();
+          const tNeon = setTimeout(() => acNeon.abort(), 12000);
+          try {
+            const nr = await fetch("/api/neon/load-workspace", {
+              method: "GET",
+              headers: { Authorization: `Bearer ${sharedToken}` },
+              cache: "no-store",
+              signal: acNeon.signal,
+            });
+            const nct = nr.headers.get("content-type") || "";
+            if (nr.ok && nct.includes("application/json")) {
+              const nj = await nr.json().catch(() => null);
+              if (nj?.ok && Array.isArray(nj.partitions)) {
+                neonOk = true;
+                for (const p of nj.partitions) {
+                  try {
+                    const parsedData = typeof p.data === "string" ? JSON.parse(p.data) : p.data;
+                    const rec: StoragePartitionRecord = {
+                      partitionId: String(p.partitionId || ""),
+                      panel: p.panel,
+                      kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
+                      ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
+                      relativePath: "",
+                      data: parsedData,
+                    };
+                    if (rec.partitionId) neonPartsLoaded.push(rec);
+                  } catch {}
+                }
+              } else {
+                hadError = true;
+              }
+            } else if (!nr.ok && nr.status !== 404) {
+              hadError = true;
+            }
+          } catch {
+            hadError = true;
+          } finally {
+            clearTimeout(tNeon);
+          }
+
+          // Fallback to /api/backup/user if Neon returned empty or failed
+          if (
+            neonPartsLoaded.length === 0 &&
+            !isServerBackupEndpointUnavailable("/api/backup/user")
+          ) {
+            const acBak = new AbortController();
+            const tBak = setTimeout(() => acBak.abort(), 12000);
+            try {
+              const br = await fetch(`/api/backup/user?uid=${encodeURIComponent(user.uid)}`, {
+                method: "GET",
+                headers: { Authorization: `Bearer ${sharedToken}` },
+                cache: "no-store",
+                signal: acBak.signal,
+              });
+              const bct = br.headers.get("content-type") || "";
+              if (br.ok && bct.includes("application/json")) {
+                const bj = await br.json().catch(() => null);
+                if (bj?.ok && bj?.backup?.workspace && hasMeaningfulWorkspaceData(bj.backup.workspace)) {
+                  backupWsLoaded = bj.backup.workspace;
+                  neonOk = neonOk || Boolean(bj?.neonPullOk);
+                  hadRemoteData = true;
+                } else if (bj?.neonTimedOut) {
+                  hadError = true;
+                }
+              } else if (!br.ok && br.status !== 404) {
+                hadError = true;
+              }
+            } catch {
+              hadError = true;
+            } finally {
+              clearTimeout(tBak);
+            }
+          }
+
+          if (neonPartsLoaded.length > 0) {
+            hadRemoteData = true;
+            const seenPids = new Set(mergedPartsForPull.map((p) => p.partitionId));
+            // Prefer Neon partitions when Firestore had nothing OR is missing a partition
+            if (firestorePartsList.length === 0) {
+              mergedPartsForPull = neonPartsLoaded;
+            } else {
+              for (const np of neonPartsLoaded) {
+                if (!seenPids.has(np.partitionId)) {
+                  mergedPartsForPull.push(np);
+                  seenPids.add(np.partitionId);
+                } else if (
+                  np.partitionId === "panel_sppg" ||
+                  np.partitionId === "panel_sppg_logos"
+                ) {
+                  const localProfEmpty = !Boolean(
+                    profileRef.current?.idSPPG?.trim() ||
+                      profileRef.current?.namaLembaga?.trim() ||
+                      profileRef.current?.namaKepala?.trim()
+                  );
+                  if (localProfEmpty && np.partitionId === "panel_sppg") {
+                    const idx = mergedPartsForPull.findIndex((p) => p.partitionId === "panel_sppg");
+                    if (idx >= 0) mergedPartsForPull[idx] = np;
+                  }
+                  if (
+                    np.partitionId === "panel_sppg_logos" &&
+                    !kopLeftLogoRef.current &&
+                    !kopRightLogoRef.current
+                  ) {
+                    const idx = mergedPartsForPull.findIndex(
+                      (p) => p.partitionId === "panel_sppg_logos"
+                    );
+                    if (idx >= 0) mergedPartsForPull[idx] = np;
+                  }
+                }
+              }
+            }
+            for (const np of neonPartsLoaded) {
+              try {
+                syncedServerPartitionBaselineRef.current[np.partitionId] = JSON.stringify(
+                  np.data ?? null
+                );
+              } catch {}
+            }
+          } else if (backupWsLoaded) {
+            const orderedBackupKeys = Object.keys(backupWsLoaded).sort(
+              (a, b) => (keyOrderPriority[a] ?? 99) - (keyOrderPriority[b] ?? 99)
+            );
+            for (const k of orderedBackupKeys) {
+              if (k === "schemaVersion" || k === "updatedAtMs" || k === "uid" || k === "email") {
+                continue;
+              }
+              pushFetchedEntry(k, (backupWsLoaded as Record<string, any>)[k]);
+            }
+          }
+        }
+
+        if (mergedPartsForPull.length > 0) {
+          const partialSnap = reassembleWorkspaceFromPartitions(mergedPartsForPull);
           const orderedPartialKeys = Object.keys(partialSnap).sort(
             (a, b) => (keyOrderPriority[a] ?? 99) - (keyOrderPriority[b] ?? 99)
           );
@@ -4231,15 +4505,14 @@ export default function App() {
             if (k === "schemaVersion" || k === "updatedAtMs") continue;
             const val = (partialSnap as Record<string, any>)[k];
             if (val !== undefined && val !== null) {
-              fetchedEntries.push({ key: k, data: val });
+              pushFetchedEntry(k, val);
             }
           }
         }
 
         const shouldFetchLegacyFallback =
           !usePartitionPull ||
-          (metaInfo?.forceAllPartitions &&
-            (!pulledPartitionsRes || pulledPartitionsRes.partitions.length === 0));
+          (metaInfo?.forceAllPartitions && mergedPartsForPull.length === 0);
 
         if (shouldFetchLegacyFallback && cleanKeys.length > 0) {
           const legacyFetched = await Promise.all(
@@ -4250,7 +4523,10 @@ export default function App() {
           );
           for (const { key, res } of legacyFetched) {
             if (res.status === "found" && res.data !== null && res.data !== undefined) {
-              fetchedEntries.push({ key, data: res.data });
+              hadRemoteData = true;
+              pushFetchedEntry(key, res.data);
+            } else if (res.status === "error") {
+              hadError = true;
             }
           }
         }
@@ -4267,7 +4543,19 @@ export default function App() {
           if (pendingDirtyKeysRef.current.has(key) && key !== "profile") {
             continue;
           }
-          if (syncedBaselineRef.current[key] === incomingSerialized) {
+          const isProfileHydrationGap =
+            key === "profile" &&
+            typeof data === "object" &&
+            Boolean(
+              data.idSPPG?.trim() ||
+                data.namaLembaga?.trim() ||
+                data.namaKepala?.trim() ||
+                data.isLocked
+            ) &&
+            (!profileRef.current?.idSPPG?.trim() ||
+              !profileRef.current?.namaLembaga?.trim() ||
+              Boolean(data.isLocked && !profileRef.current?.isLocked));
+          if (!isProfileHydrationGap && syncedBaselineRef.current[key] === incomingSerialized) {
             continue;
           }
 
@@ -4631,17 +4919,36 @@ export default function App() {
           );
         }
 
-        if (updatedAny && !metaInfo?.silent) {
-          setAutoArchiveToast("Perubahan & kunci lembar kerja dari perangkat lain tersinkronisasi.");
-          setTimeout(() => {
-            setAutoArchiveToast((cur) =>
-              cur === "Perubahan & kunci lembar kerja dari perangkat lain tersinkronisasi." ? null : cur
-            );
-          }, 4500);
+        lastPullDiagnosticsRef.current = {
+          hadRemoteData,
+          hadError,
+          updatedAny,
+          firestoreOk,
+          neonOk,
+        };
+        if (updatedAny) {
+          setCloudStatusMessage(neonOk ? "Tersinkron · Cloud & Neon" : "Tersinkron");
+          if (!metaInfo?.silent) {
+            setAutoArchiveToast("Perubahan & kunci lembar kerja dari perangkat lain tersinkronisasi.");
+            setTimeout(() => {
+              setAutoArchiveToast((cur) =>
+                cur === "Perubahan & kunci lembar kerja dari perangkat lain tersinkronisasi." ? null : cur
+              );
+            }, 4500);
+          }
+        } else if (hadError && !hadRemoteData) {
+          setCloudStatusMessage("Koneksi Lambat · Ketuk Sinkronisasi untuk Memuat Data");
         }
         return updatedAny;
       } catch (err) {
         console.warn("Notice menarik pembaruan lintas perangkat:", err);
+        lastPullDiagnosticsRef.current = {
+          hadRemoteData: false,
+          hadError: true,
+          updatedAny: false,
+          firestoreOk: false,
+          neonOk: false,
+        };
         return false;
       } finally {
         isPullingRemoteMetaRef.current = false;
@@ -4887,11 +5194,20 @@ export default function App() {
     pullRemoteStateKeys,
   ]);
 
+  useEffect(() => {
+    pullRemoteStateKeysRef.current = pullRemoteStateKeys;
+  }, [pullRemoteStateKeys]);
+
   const handleManualSyncNow = React.useCallback(async () => {
     if (!canAutoSyncCloud || !user?.uid || isManualSyncing) return;
     setIsManualSyncing(true);
     try {
-      await flushPendingWorkspaceWrites().catch(() => false);
+      const localSnapBefore = buildCurrentWorkspaceSnapshot();
+      const localHasMeaningful = hasMeaningfulWorkspaceData(localSnapBefore);
+      // Never flush empty local defaults over Cloud/Neon before pulling on a fresh device
+      if (localHasMeaningful && pendingDirtyKeysRef.current.size > 0) {
+        await flushPendingWorkspaceWrites().catch(() => false);
+      }
       const updated = await pullRemoteStateKeys(
         [
           "profile",
@@ -4923,23 +5239,43 @@ export default function App() {
         ],
         { silent: true, forceAllPartitions: true }
       );
+      const diag = lastPullDiagnosticsRef.current;
+      // If local device holds saved data while remote server is empty, push it now so other devices receive it
+      if (!updated && localHasMeaningful && !diag.hadRemoteData && !diag.hadError) {
+        await flushPendingWorkspaceWrites({
+          forceKeys: ["profile", "kopLeftLogo", "kopRightLogo"],
+        }).catch(() => false);
+      }
       try {
         window.dispatchEvent(new CustomEvent("sisper:remote-ikss-photos-refresh"));
       } catch {}
-      setAutoArchiveToast(
-        updated
-          ? "Pembaruan terbaru dari perangkat lain berhasil disinkronkan."
-          : "Semua lembar kerja sudah sama & tersinkronisasi dengan Cloud."
-      );
+
+      const localHasMeaningfulAfter = hasMeaningfulWorkspaceData(buildCurrentWorkspaceSnapshot());
+      const toastMsg = updated
+        ? "Pembaruan terbaru dari perangkat lain berhasil disinkronkan dari Cloud & Neon."
+        : diag.hadError && !localHasMeaningfulAfter
+        ? "Koneksi ke server/Neon tertunda — pastikan sinyal stabil lalu ketuk Sinkronisasi lagi."
+        : !diag.hadRemoteData && !localHasMeaningfulAfter
+        ? "Belum ada data tersimpan di server untuk akun ini. Simpan dari perangkat utama terlebih dahulu."
+        : localHasMeaningful && !diag.hadRemoteData && !diag.hadError
+        ? "Data lokal Anda telah dikirim ke Cloud & Neon agar sama di semua perangkat."
+        : "Semua lembar kerja sudah sama & tersinkronisasi dengan Cloud & Neon.";
+
+      setAutoArchiveToast(toastMsg);
       setTimeout(() => {
-        setAutoArchiveToast((cur) =>
-          cur?.includes("tersinkronkan") || cur?.includes("disinkronkan") ? null : cur
-        );
-      }, 3800);
+        setAutoArchiveToast((cur) => (cur === toastMsg ? null : cur));
+      }, 4500);
     } finally {
       setIsManualSyncing(false);
     }
-  }, [canAutoSyncCloud, user?.uid, isManualSyncing, flushPendingWorkspaceWrites, pullRemoteStateKeys]);
+  }, [
+    canAutoSyncCloud,
+    user?.uid,
+    isManualSyncing,
+    buildCurrentWorkspaceSnapshot,
+    flushPendingWorkspaceWrites,
+    pullRemoteStateKeys,
+  ]);
 
   const handleSafeSignOut = React.useCallback(async () => {
     try {

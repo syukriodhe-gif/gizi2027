@@ -3014,7 +3014,14 @@ const invalidateAdminVerificationCacheForUid = (uid?: string) => {
 
 const verifyFirebaseIdTokenString = async (
   rawToken: string
-): Promise<{ uid: string; email: string; isAdmin: boolean; isMainAdmin: boolean; idToken: string } | null> => {
+): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isAdmin: boolean;
+  isMainAdmin: boolean;
+  idToken: string;
+} | null> => {
   const idToken = String(rawToken || "").trim();
   if (!idToken || idToken.length < 40 || idToken.length > 8192) return null;
 
@@ -3029,6 +3036,7 @@ const verifyFirebaseIdTokenString = async (
     return {
       uid: cached.uid,
       email: cached.email,
+      emailVerified: Boolean(cached.emailVerified),
       isAdmin,
       isMainAdmin,
       idToken,
@@ -3077,6 +3085,7 @@ const verifyFirebaseIdTokenString = async (
     return {
       uid,
       email,
+      emailVerified,
       isAdmin,
       isMainAdmin,
       idToken,
@@ -3088,7 +3097,14 @@ const verifyFirebaseIdTokenString = async (
 
 const verifyFirebaseBearerToken = async (
   req: express.Request
-): Promise<{ uid: string; email: string; isAdmin: boolean; isMainAdmin: boolean; idToken: string } | null> => {
+): Promise<{
+  uid: string;
+  email: string;
+  emailVerified: boolean;
+  isAdmin: boolean;
+  isMainAdmin: boolean;
+  idToken: string;
+} | null> => {
   const authHeader = String(req.headers.authorization || "");
   if (!authHeader.startsWith("Bearer ")) return null;
   return verifyFirebaseIdTokenString(authHeader.slice(7));
@@ -5575,7 +5591,7 @@ export async function createApp(options?: {
       }
       res.setHeader("Cache-Control", "no-store");
       let found = userWorkspaceBackups.get(requestedUid) || null;
-      if (!found && verified.email && requestedUid === verified.uid) {
+      if (!found && verified.email && verified.emailVerified && requestedUid === verified.uid) {
         for (const item of userWorkspaceBackups.values()) {
           if (normalizeEmail(item.email) === verified.email) {
             found = item;
@@ -5594,10 +5610,16 @@ export async function createApp(options?: {
       // Harmonized auto-pull strictly from Neon Console (+ local /tmp cache)
       const neonReady = isNeonConfigured();
       const sbReady = false;
+      let neonTimedOut = false;
       const neonPull = neonReady
         ? await Promise.race([
             loadWorkspaceFromNeon(requestedUid).catch(() => null),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 4500)),
+            new Promise<null>((resolve) =>
+              setTimeout(() => {
+                neonTimedOut = true;
+                resolve(null);
+              }, 12000)
+            ),
           ])
         : null;
 
@@ -5712,6 +5734,8 @@ export async function createApp(options?: {
         externalConfigured: false,
         githubServerConfigured: false,
         neonServerConfigured: neonReady,
+        neonPullOk: Boolean(neonPull?.ok),
+        neonTimedOut,
         supabaseServerConfigured: sbReady,
         mergedFromSources,
       });

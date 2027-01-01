@@ -3221,27 +3221,138 @@ async function loadWorkspaceFromNeon(userId) {
     const sql = getSqlClient();
     const rows = await withNeonRetry(
       () => sql.query(
-        `SELECT wp.partition_id, wp.user_id, u.email AS owner_email,
+        `SELECT wp.partition_id, wp.user_id, COALESCE(u.email, '') AS owner_email,
                 wp.panel, wp.kind, wp.date_key, wp.data, wp.updated_at
          FROM workspace_partitions wp
-         INNER JOIN users u ON u.id = wp.user_id
+         LEFT JOIN users u ON u.id = wp.user_id
          WHERE wp.user_id = $1
          ORDER BY wp.updated_at DESC`,
         [userId]
       )
     );
+    const partitions = rows.map((r) => ({
+      partitionId: r.partition_id,
+      userId: r.user_id,
+      ownerEmail: r.owner_email || "",
+      panel: r.panel,
+      kind: r.kind,
+      dateKey: r.date_key,
+      data: r.data,
+      updatedAt: String(r.updated_at)
+    }));
+    const hasSppgBase = partitions.some((p) => p.partitionId === "panel_sppg");
+    const hasSppgLogos = partitions.some((p) => p.partitionId === "panel_sppg_logos");
+    if (!hasSppgBase || !hasSppgLogos) {
+      try {
+        const sppgRows = await withNeonRetry(
+          () => sql.query(
+            `SELECT sp.user_id, COALESCE(u.email, '') AS owner_email,
+                    sp.id_sppg, sp.nama_lembaga, sp.alamat, sp.kab_kota, sp.provinsi,
+                    sp.no_hp_sppi, sp.nama_kepala, sp.nama_ahli_gizi, sp.nama_yayasan,
+                    sp.ketua_yayasan, sp.nama_akuntan, sp.nama_chef, sp.nama_asisten_lapangan,
+                    sp.tahun_anggaran, sp.awal_periode_berikutnya, sp.periode_dates,
+                    sp.kop_line1, sp.kop_line2, sp.kop_left_logo, sp.kop_right_logo,
+                    sp.ttd_images, sp.paper_size, sp.onboarding_completed, sp.is_locked,
+                    sp.updated_at
+             FROM sppg_profiles sp
+             LEFT JOIN users u ON u.id = sp.user_id
+             WHERE sp.user_id = $1
+             ORDER BY sp.updated_at DESC
+             LIMIT 1`,
+            [userId]
+          )
+        );
+        const sp = sppgRows[0];
+        if (sp) {
+          const updatedAtStr = String(sp.updated_at || (/* @__PURE__ */ new Date()).toISOString());
+          if (!hasSppgBase) {
+            const parsedDates = Array.isArray(sp.periode_dates) ? sp.periode_dates : typeof sp.periode_dates === "string" ? (() => {
+              try {
+                const p = JSON.parse(sp.periode_dates);
+                return Array.isArray(p) ? p : [];
+              } catch {
+                return [];
+              }
+            })() : [];
+            const parsedTtd = sp.ttd_images && typeof sp.ttd_images === "object" ? sp.ttd_images : typeof sp.ttd_images === "string" ? (() => {
+              try {
+                const p = JSON.parse(sp.ttd_images);
+                return p && typeof p === "object" ? p : {};
+              } catch {
+                return {};
+              }
+            })() : {};
+            const hasRealIdentity = Boolean(
+              String(sp.id_sppg || "").trim() || String(sp.nama_lembaga || "").trim() || String(sp.alamat || "").trim() || String(sp.nama_kepala || "").trim() || String(sp.nama_ahli_gizi || "").trim()
+            );
+            if (hasRealIdentity) {
+              partitions.push({
+                partitionId: "panel_sppg",
+                userId: sp.user_id,
+                ownerEmail: sp.owner_email || "",
+                panel: "sppg",
+                kind: "panel_base",
+                dateKey: null,
+                data: JSON.stringify({
+                  profile: {
+                    idSPPG: String(sp.id_sppg || ""),
+                    namaLembaga: String(sp.nama_lembaga || ""),
+                    alamat: String(sp.alamat || ""),
+                    kabKota: String(sp.kab_kota || ""),
+                    provinsi: String(sp.provinsi || ""),
+                    noHpSPPI: String(sp.no_hp_sppi || ""),
+                    namaKepala: String(sp.nama_kepala || ""),
+                    namaAhliGizi: String(sp.nama_ahli_gizi || ""),
+                    namaYayasan: String(sp.nama_yayasan || ""),
+                    ketuaYayasan: String(sp.ketua_yayasan || ""),
+                    namaAkuntan: String(sp.nama_akuntan || ""),
+                    namaChef: String(sp.nama_chef || ""),
+                    namaAsistenLapangan: String(sp.nama_asisten_lapangan || ""),
+                    tahunAnggaran: String(sp.tahun_anggaran || ""),
+                    awalPeriodeBerikutnya: String(sp.awal_periode_berikutnya || ""),
+                    periodeDates: parsedDates,
+                    onboardingCompleted: Boolean(sp.onboarding_completed),
+                    isLocked: Boolean(sp.is_locked),
+                    ttdConfig: parsedTtd
+                  },
+                  kopLine1: String(sp.kop_line1 || "BADAN GIZI NASIONAL"),
+                  kopLine2: String(sp.kop_line2 || "SATUAN PELAYANAN PEMENUHAN GIZI"),
+                  paperSize: sp.paper_size === "F4" ? "F4" : "A4"
+                }),
+                updatedAt: updatedAtStr
+              });
+            }
+          }
+          if (!hasSppgLogos) {
+            const leftLogo = String(sp.kop_left_logo || "").trim();
+            const rightLogo = String(sp.kop_right_logo || "").trim();
+            if (leftLogo || rightLogo) {
+              partitions.push({
+                partitionId: "panel_sppg_logos",
+                userId: sp.user_id,
+                ownerEmail: sp.owner_email || "",
+                panel: "sppg",
+                kind: "panel_base",
+                dateKey: null,
+                data: JSON.stringify({
+                  kopLeftLogo: leftLogo,
+                  kopRightLogo: rightLogo
+                }),
+                updatedAt: updatedAtStr
+              });
+            }
+          }
+        }
+      } catch (fbErr) {
+        console.warn(
+          "[Neon] sppg_profiles fallback warning:",
+          fbErr instanceof Error ? fbErr.message : String(fbErr)
+        );
+      }
+    }
     return {
       ok: true,
-      partitions: rows.map((r) => ({
-        partitionId: r.partition_id,
-        userId: r.user_id,
-        ownerEmail: r.owner_email || "",
-        panel: r.panel,
-        kind: r.kind,
-        dateKey: r.date_key,
-        data: r.data,
-        updatedAt: String(r.updated_at)
-      }))
+      partitions
     };
   } catch (err) {
     console.error("[Neon] Load workspace failed:", err instanceof Error ? err.message : String(err));
@@ -5596,6 +5707,7 @@ var verifyFirebaseIdTokenString = async (rawToken) => {
     return {
       uid: cached.uid,
       email: cached.email,
+      emailVerified: Boolean(cached.emailVerified),
       isAdmin,
       isMainAdmin,
       idToken
@@ -5638,6 +5750,7 @@ var verifyFirebaseIdTokenString = async (rawToken) => {
     return {
       uid,
       email,
+      emailVerified,
       isAdmin,
       isMainAdmin,
       idToken
@@ -7189,7 +7302,7 @@ data: ${JSON.stringify(initialSnapshot)}
       }
       res.setHeader("Cache-Control", "no-store");
       let found = userWorkspaceBackups.get(requestedUid) || null;
-      if (!found && verified.email && requestedUid === verified.uid) {
+      if (!found && verified.email && verified.emailVerified && requestedUid === verified.uid) {
         for (const item of userWorkspaceBackups.values()) {
           if (normalizeEmail(item.email) === verified.email) {
             found = item;
@@ -7202,9 +7315,15 @@ data: ${JSON.stringify(initialSnapshot)}
       });
       const neonReady = isNeonConfigured();
       const sbReady = false;
+      let neonTimedOut = false;
       const neonPull = neonReady ? await Promise.race([
         loadWorkspaceFromNeon(requestedUid).catch(() => null),
-        new Promise((resolve) => setTimeout(() => resolve(null), 4500))
+        new Promise(
+          (resolve) => setTimeout(() => {
+            neonTimedOut = true;
+            resolve(null);
+          }, 12e3)
+        )
       ]) : null;
       const mergedByPid = /* @__PURE__ */ new Map();
       const neonPidSet = /* @__PURE__ */ new Set();
@@ -7299,6 +7418,8 @@ data: ${JSON.stringify(initialSnapshot)}
         externalConfigured: false,
         githubServerConfigured: false,
         neonServerConfigured: neonReady,
+        neonPullOk: Boolean(neonPull?.ok),
+        neonTimedOut,
         supabaseServerConfigured: sbReady,
         mergedFromSources
       });

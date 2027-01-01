@@ -23,6 +23,13 @@ const SAFE_RESET_PREFIXES = [
 const isStorageQuotaMessage = (msg: string): boolean =>
   /quota|setItem|exceeded.*storage|QuotaExceededError/i.test(msg || "");
 
+const CHUNK_RELOAD_GUARD_KEY = "sisper_chunk_reload_at";
+
+const isDynamicImportMessage = (msg: string): boolean =>
+  /Failed to fetch dynamically imported module|Loading chunk|ChunkLoadError|Importing a module script failed|error loading dynamically imported module/i.test(
+    msg || ""
+  );
+
 export class AppErrorBoundary extends React.Component<
   AppErrorBoundaryProps,
   AppErrorBoundaryState
@@ -42,7 +49,9 @@ export class AppErrorBoundary extends React.Component<
     const msg = error instanceof Error ? error.message : String(error || "Terjadi kendala saat memuat aplikasi.");
     return {
       hasError: true,
-      errorMessage: msg,
+      errorMessage: isDynamicImportMessage(msg)
+        ? "Modul tampilan gagal dimuat sementara karena pembaruan server atau koneksi. Silakan muat ulang halaman."
+        : msg,
       isQuotaError: isStorageQuotaMessage(msg),
     };
   }
@@ -51,6 +60,15 @@ export class AppErrorBoundary extends React.Component<
     const msg = error instanceof Error ? error.message : String(error || "");
     if (isStorageQuotaMessage(msg)) {
       pruneHeavyLocalStorageCaches({ stage: 2 });
+    } else if (isDynamicImportMessage(msg) && typeof window !== "undefined") {
+      try {
+        const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || "0");
+        if (Date.now() - lastReload > 15_000) {
+          sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(Date.now()));
+          window.location.reload();
+          return;
+        }
+      } catch {}
     }
     console.error("[GiziSync ErrorBoundary]:", error, info?.componentStack);
   }

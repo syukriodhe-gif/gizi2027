@@ -64,19 +64,56 @@ import GlobalScheduleControlBar, {
 } from "./components/GlobalScheduleControlBar";
 import ActiveAccountBadge from "./components/ActiveAccountBadge";
 
-const SPPGProfileTab = React.lazy(() => import("./components/SPPGProfileTab"));
-const PenerimaManfaatTab = React.lazy(() => import("./components/PenerimaManfaatTab"));
-const MasterMenuTab = React.lazy(() => import("./components/MasterMenuTab"));
-const FoodCostTab = React.lazy(() => import("./components/FoodCostTab"));
-const CekGiziTab = React.lazy(() => import("./components/CekGiziTab"));
-const DashboardOutputs = React.lazy(() => import("./components/DashboardOutputs"));
-const NotaPesananLogistikTab = React.lazy(() => import("./components/NotaPesananLogistikTab"));
-const RujukanJuknisTab = React.lazy(() => import("./components/RujukanJuknisTab"));
-const HandbookTab = React.lazy(() => import("./components/HandbookTab"));
-const ArsipTab = React.lazy(() => import("./components/ArsipTab"));
-const IkssMenuTab = React.lazy(() => import("./components/IkssMenuTab"));
-const FormSopTab = React.lazy(() => import("./components/FormSopTab"));
-const AdminPanel = React.lazy(() => import("./components/AdminPanel"));
+const CHUNK_RELOAD_GUARD_KEY = "sisper_chunk_reload_at";
+const isDynamicImportFailure = (err: unknown): boolean => {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return /Failed to fetch dynamically imported module|Loading chunk|ChunkLoadError|Importing a module script failed|error loading dynamically imported module/i.test(
+    msg
+  );
+};
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>
+): React.LazyExoticComponent<T> {
+  return React.lazy(async () => {
+    const delays = [500, 1200];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        if (!isDynamicImportFailure(err) || attempt === delays.length) break;
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+      }
+    }
+    if (isDynamicImportFailure(lastError) && typeof window !== "undefined") {
+      try {
+        const lastReload = Number(sessionStorage.getItem(CHUNK_RELOAD_GUARD_KEY) || "0");
+        if (Date.now() - lastReload > 15_000) {
+          sessionStorage.setItem(CHUNK_RELOAD_GUARD_KEY, String(Date.now()));
+          window.location.reload();
+          return new Promise<{ default: T }>(() => {});
+        }
+      } catch {}
+    }
+    throw lastError;
+  });
+}
+
+const SPPGProfileTab = lazyWithRetry(() => import("./components/SPPGProfileTab"));
+const PenerimaManfaatTab = lazyWithRetry(() => import("./components/PenerimaManfaatTab"));
+const MasterMenuTab = lazyWithRetry(() => import("./components/MasterMenuTab"));
+const FoodCostTab = lazyWithRetry(() => import("./components/FoodCostTab"));
+const CekGiziTab = lazyWithRetry(() => import("./components/CekGiziTab"));
+const DashboardOutputs = lazyWithRetry(() => import("./components/DashboardOutputs"));
+const NotaPesananLogistikTab = lazyWithRetry(() => import("./components/NotaPesananLogistikTab"));
+const RujukanJuknisTab = lazyWithRetry(() => import("./components/RujukanJuknisTab"));
+const HandbookTab = lazyWithRetry(() => import("./components/HandbookTab"));
+const ArsipTab = lazyWithRetry(() => import("./components/ArsipTab"));
+const IkssMenuTab = lazyWithRetry(() => import("./components/IkssMenuTab"));
+const FormSopTab = lazyWithRetry(() => import("./components/FormSopTab"));
+const AdminPanel = lazyWithRetry(() => import("./components/AdminPanel"));
 
 // Icons & Animation
 import {

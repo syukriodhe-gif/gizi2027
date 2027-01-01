@@ -1664,7 +1664,12 @@ export default function App() {
             updatedAtMs?: number;
           } | null> => {
             if (!idToken) return null;
-            if (!isServerBackupEndpointUnavailable("/api/backup/user")) {
+
+            const readBackupRelay = async (): Promise<{
+              workspace?: UserWorkspaceSnapshot;
+              updatedAtMs?: number;
+            } | null> => {
+              if (isServerBackupEndpointUnavailable("/api/backup/user")) return null;
               const ac = new AbortController();
               const t = setTimeout(() => ac.abort(), 12000);
               try {
@@ -1691,54 +1696,84 @@ export default function App() {
               } finally {
                 clearTimeout(t);
               }
-            }
-            // Direct Neon fallback if /api/backup/user timed out or returned empty workspace
-            const acNeon = new AbortController();
-            const tNeon = setTimeout(() => acNeon.abort(), 12000);
-            try {
-              const nr = await fetch("/api/neon/load-workspace", {
-                method: "GET",
-                headers: { Authorization: `Bearer ${idToken}` },
-                cache: "no-store",
-                signal: acNeon.signal,
-              });
-              const nct = nr.headers.get("content-type") || "";
-              if (nr.ok && nct.includes("application/json")) {
-                const nj = await nr.json().catch(() => null);
-                if (nj?.ok && Array.isArray(nj.partitions) && nj.partitions.length > 0) {
-                  const parsedParts: StoragePartitionRecord[] = [];
-                  let maxNeonMs = 0;
-                  for (const p of nj.partitions) {
-                    const ts = Date.parse(String(p?.updatedAt || ""));
-                    if (Number.isFinite(ts) && ts > maxNeonMs) maxNeonMs = ts;
-                    try {
-                      parsedParts.push({
-                        partitionId: String(p.partitionId || ""),
-                        panel: p.panel,
-                        kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
-                        ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
-                        relativePath: "",
-                        data: typeof p.data === "string" ? JSON.parse(p.data) : p.data,
+              return null;
+            };
+
+            const readNeonWorkspace = async (): Promise<{
+              workspace?: UserWorkspaceSnapshot;
+              updatedAtMs?: number;
+            } | null> => {
+              const acNeon = new AbortController();
+              const tNeon = setTimeout(() => acNeon.abort(), 12000);
+              try {
+                const nr = await fetch("/api/neon/load-workspace", {
+                  method: "GET",
+                  headers: { Authorization: `Bearer ${idToken}` },
+                  cache: "no-store",
+                  signal: acNeon.signal,
+                });
+                const nct = nr.headers.get("content-type") || "";
+                if (nr.ok && nct.includes("application/json")) {
+                  const nj = await nr.json().catch(() => null);
+                  if (nj?.ok && Array.isArray(nj.partitions) && nj.partitions.length > 0) {
+                    const parsedParts: StoragePartitionRecord[] = [];
+                    let maxNeonMs = 0;
+                    for (const p of nj.partitions) {
+                      const ts = Date.parse(String(p?.updatedAt || ""));
+                      if (Number.isFinite(ts) && ts > maxNeonMs) maxNeonMs = ts;
+                      try {
+                        parsedParts.push({
+                          partitionId: String(p.partitionId || ""),
+                          panel: p.panel,
+                          kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
+                          ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
+                          relativePath: "",
+                          data: typeof p.data === "string" ? JSON.parse(p.data) : p.data,
+                        });
+                      } catch {}
+                    }
+                    if (parsedParts.length > 0) {
+                      const ws = reassembleWorkspaceFromPartitions(parsedParts, {
+                        uid: user.uid,
+                        email: user.email || "",
+                        updatedAtMs: maxNeonMs || Date.now(),
                       });
-                    } catch {}
-                  }
-                  if (parsedParts.length > 0) {
-                    const ws = reassembleWorkspaceFromPartitions(parsedParts, {
-                      uid: user.uid,
-                      email: user.email || "",
-                      updatedAtMs: maxNeonMs || Date.now(),
-                    });
-                    if (hasMeaningfulWorkspaceData(ws)) {
-                      serverBackupFailed = false;
-                      return { workspace: ws, updatedAtMs: maxNeonMs || Date.now() };
+                      if (hasMeaningfulWorkspaceData(ws)) {
+                        return { workspace: ws, updatedAtMs: maxNeonMs || Date.now() };
+                      }
                     }
                   }
+                } else if (!nr.ok && nr.status !== 404) {
+                  serverBackupFailed = true;
                 }
+              } catch {
+                serverBackupFailed = true;
+              } finally {
+                clearTimeout(tNeon);
               }
-            } catch {
-              serverBackupFailed = true;
-            } finally {
-              clearTimeout(tNeon);
+              return null;
+            };
+
+            // Pull BOTH /api/backup/user and /api/neon/load-workspace in parallel so partial cache never masks any panel in Neon
+            const [relayRes, neonRes] = await Promise.all([readBackupRelay(), readNeonWorkspace()]);
+            const baseDef = isMainAdminAccount ? INITIAL_SPPG_PROFILE : EMPTY_SPPG_PROFILE;
+            if (neonRes?.workspace && relayRes?.workspace) {
+              serverBackupFailed = false;
+              const merged = nonDestructiveMergeWorkspaces(
+                { ...neonRes.workspace, uid: user.uid, email: user.email || "" },
+                { ...relayRes.workspace, uid: user.uid, email: user.email || "" },
+                baseDef,
+                { authoritativeCurrent: false }
+              );
+              const maxMs = Math.max(Number(neonRes.updatedAtMs) || 0, Number(relayRes.updatedAtMs) || 0);
+              return { workspace: merged, updatedAtMs: maxMs || Date.now() };
+            }
+            if (neonRes?.workspace) {
+              serverBackupFailed = false;
+              return neonRes;
+            }
+            if (relayRes?.workspace) {
+              return relayRes;
             }
             return null;
           };
@@ -2165,13 +2200,13 @@ export default function App() {
                 needsCloudReupload = true;
               }
             } else {
-              // Non-destructive backfill of any days/panels present in server backup but absent in Firestore
+              // Non-destructive merge of ALL panels, locks, dates, logos, archives, sandbox, IKSS, SOP & nota between Firestore and Neon
               const prevCounts = summarizeWorkspacePopulatedCounts(finalWorkspace);
               const mergedWithServer = nonDestructiveMergeWorkspaces(
                 finalWorkspace,
                 serverWs,
                 baseProfileDefault,
-                { authoritativeCurrent: true }
+                { authoritativeCurrent: false }
               );
               const afterCounts = summarizeWorkspacePopulatedCounts(mergedWithServer);
               if (afterCounts.penerimaDays > prevCounts.penerimaDays) pendingUploadKeys.push("harianPM", "harianPmByDate");
@@ -2180,6 +2215,25 @@ export default function App() {
               if (afterCounts.ikssItems > prevCounts.ikssItems) pendingUploadKeys.push("ikssData");
               if (afterCounts.sopDays > prevCounts.sopDays) pendingUploadKeys.push("sopData");
               if (afterCounts.notaSheets > prevCounts.notaSheets) pendingUploadKeys.push("notaData");
+              if (
+                (!finalWorkspace.profile?.idSPPG?.trim() && serverWs.profile?.idSPPG?.trim()) ||
+                (!finalWorkspace.profile?.namaLembaga?.trim() && serverWs.profile?.namaLembaga?.trim()) ||
+                (!finalWorkspace.profile?.isLocked && serverWs.profile?.isLocked)
+              ) {
+                pendingUploadKeys.push("profile");
+              }
+              if (!finalWorkspace.kopLeftLogo && serverWs.kopLeftLogo) pendingUploadKeys.push("kopLeftLogo");
+              if (!finalWorkspace.kopRightLogo && serverWs.kopRightLogo) pendingUploadKeys.push("kopRightLogo");
+              if ((!finalWorkspace.savedPeriods || finalWorkspace.savedPeriods.length === 0) && (serverWs.savedPeriods?.length || 0) > 0) {
+                pendingUploadKeys.push("savedPeriods");
+              }
+              if ((!finalWorkspace.docArchives || finalWorkspace.docArchives.length === 0) && (serverWs.docArchives?.length || 0) > 0) {
+                pendingUploadKeys.push("docArchives");
+              }
+              if ((!finalWorkspace.cekGiziItems || finalWorkspace.cekGiziItems.length === 0) && (serverWs.cekGiziItems?.length || 0) > 0) {
+                pendingUploadKeys.push("cekGiziItems");
+              }
+              if (!finalWorkspace.handbookCover && serverWs.handbookCover) pendingUploadKeys.push("handbookCover");
               finalWorkspace = mergedWithServer;
             }
             if (erroredKeySet.size > 0) {
@@ -2668,6 +2722,10 @@ export default function App() {
             loadedCloudUidRef.current = user.uid;
             lastHydratedCloudUidRef.current = user.uid;
             setLoadedCloudUid(user.uid);
+            // Automatically pull IKSS food photos from Neon PostgreSQL media store on login across all devices
+            try {
+              window.dispatchEvent(new CustomEvent("sisper:remote-ikss-photos-refresh"));
+            } catch {}
             if (quotaPausedAtLoad) {
               markCloudCommitBackupSaved({
                 committedKeys: cleanDirtyList,
@@ -4352,7 +4410,6 @@ export default function App() {
           }
         }
 
-        let mergedPartsForPull: StoragePartitionRecord[] = [...firestorePartsList];
         const needsNeonPull = Boolean(
           sharedToken &&
             (metaInfo?.forceAllPartitions ||
@@ -4360,56 +4417,54 @@ export default function App() {
               pulledPartitionsRes?.status === "error")
         );
 
-        if (needsNeonPull && sharedToken) {
-          let neonPartsLoaded: StoragePartitionRecord[] = [];
-          let backupWsLoaded: UserWorkspaceSnapshot | null = null;
+        let neonPartsLoaded: StoragePartitionRecord[] = [];
+        let backupWsLoaded: UserWorkspaceSnapshot | null = null;
 
-          // First try /api/neon/load-workspace directly (authoritative Neon PostgreSQL)
-          const acNeon = new AbortController();
-          const tNeon = setTimeout(() => acNeon.abort(), 12000);
-          try {
-            const nr = await fetch("/api/neon/load-workspace", {
-              method: "GET",
-              headers: { Authorization: `Bearer ${sharedToken}` },
-              cache: "no-store",
-              signal: acNeon.signal,
-            });
-            const nct = nr.headers.get("content-type") || "";
-            if (nr.ok && nct.includes("application/json")) {
-              const nj = await nr.json().catch(() => null);
-              if (nj?.ok && Array.isArray(nj.partitions)) {
-                neonOk = true;
-                for (const p of nj.partitions) {
-                  try {
-                    const parsedData = typeof p.data === "string" ? JSON.parse(p.data) : p.data;
-                    const rec: StoragePartitionRecord = {
-                      partitionId: String(p.partitionId || ""),
-                      panel: p.panel,
-                      kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
-                      ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
-                      relativePath: "",
-                      data: parsedData,
-                    };
-                    if (rec.partitionId) neonPartsLoaded.push(rec);
-                  } catch {}
+        if (needsNeonPull && sharedToken) {
+          const pullNeonDirect = async () => {
+            const acNeon = new AbortController();
+            const tNeon = setTimeout(() => acNeon.abort(), 12000);
+            try {
+              const nr = await fetch("/api/neon/load-workspace", {
+                method: "GET",
+                headers: { Authorization: `Bearer ${sharedToken}` },
+                cache: "no-store",
+                signal: acNeon.signal,
+              });
+              const nct = nr.headers.get("content-type") || "";
+              if (nr.ok && nct.includes("application/json")) {
+                const nj = await nr.json().catch(() => null);
+                if (nj?.ok && Array.isArray(nj.partitions)) {
+                  neonOk = true;
+                  for (const p of nj.partitions) {
+                    try {
+                      const parsedData = typeof p.data === "string" ? JSON.parse(p.data) : p.data;
+                      const rec: StoragePartitionRecord = {
+                        partitionId: String(p.partitionId || ""),
+                        panel: p.panel,
+                        kind: p.kind === "panel_date" || p.kind === "panel_item" ? p.kind : "panel_base",
+                        ...(p.dateKey ? { dateKey: String(p.dateKey) } : {}),
+                        relativePath: "",
+                        data: parsedData,
+                      };
+                      if (rec.partitionId) neonPartsLoaded.push(rec);
+                    } catch {}
+                  }
+                } else {
+                  hadError = true;
                 }
-              } else {
+              } else if (!nr.ok && nr.status !== 404) {
                 hadError = true;
               }
-            } else if (!nr.ok && nr.status !== 404) {
+            } catch {
               hadError = true;
+            } finally {
+              clearTimeout(tNeon);
             }
-          } catch {
-            hadError = true;
-          } finally {
-            clearTimeout(tNeon);
-          }
+          };
 
-          // Fallback to /api/backup/user if Neon returned empty or failed
-          if (
-            neonPartsLoaded.length === 0 &&
-            !isServerBackupEndpointUnavailable("/api/backup/user")
-          ) {
+          const pullBackupRelay = async () => {
+            if (isServerBackupEndpointUnavailable("/api/backup/user")) return;
             const acBak = new AbortController();
             const tBak = setTimeout(() => acBak.abort(), 12000);
             try {
@@ -4437,45 +4492,13 @@ export default function App() {
             } finally {
               clearTimeout(tBak);
             }
-          }
+          };
+
+          // Pull Neon PostgreSQL AND backup relay in parallel so every panel is always checked
+          await Promise.all([pullNeonDirect(), pullBackupRelay()]);
 
           if (neonPartsLoaded.length > 0) {
             hadRemoteData = true;
-            const seenPids = new Set(mergedPartsForPull.map((p) => p.partitionId));
-            // Prefer Neon partitions when Firestore had nothing OR is missing a partition
-            if (firestorePartsList.length === 0) {
-              mergedPartsForPull = neonPartsLoaded;
-            } else {
-              for (const np of neonPartsLoaded) {
-                if (!seenPids.has(np.partitionId)) {
-                  mergedPartsForPull.push(np);
-                  seenPids.add(np.partitionId);
-                } else if (
-                  np.partitionId === "panel_sppg" ||
-                  np.partitionId === "panel_sppg_logos"
-                ) {
-                  const localProfEmpty = !Boolean(
-                    profileRef.current?.idSPPG?.trim() ||
-                      profileRef.current?.namaLembaga?.trim() ||
-                      profileRef.current?.namaKepala?.trim()
-                  );
-                  if (localProfEmpty && np.partitionId === "panel_sppg") {
-                    const idx = mergedPartsForPull.findIndex((p) => p.partitionId === "panel_sppg");
-                    if (idx >= 0) mergedPartsForPull[idx] = np;
-                  }
-                  if (
-                    np.partitionId === "panel_sppg_logos" &&
-                    !kopLeftLogoRef.current &&
-                    !kopRightLogoRef.current
-                  ) {
-                    const idx = mergedPartsForPull.findIndex(
-                      (p) => p.partitionId === "panel_sppg_logos"
-                    );
-                    if (idx >= 0) mergedPartsForPull[idx] = np;
-                  }
-                }
-              }
-            }
             for (const np of neonPartsLoaded) {
               try {
                 syncedServerPartitionBaselineRef.current[np.partitionId] = JSON.stringify(
@@ -4483,27 +4506,51 @@ export default function App() {
                 );
               } catch {}
             }
-          } else if (backupWsLoaded) {
-            const orderedBackupKeys = Object.keys(backupWsLoaded).sort(
-              (a, b) => (keyOrderPriority[a] ?? 99) - (keyOrderPriority[b] ?? 99)
-            );
-            for (const k of orderedBackupKeys) {
-              if (k === "schemaVersion" || k === "updatedAtMs" || k === "uid" || k === "email") {
-                continue;
-              }
-              pushFetchedEntry(k, (backupWsLoaded as Record<string, any>)[k]);
-            }
           }
         }
 
-        if (mergedPartsForPull.length > 0) {
-          const partialSnap = reassembleWorkspaceFromPartitions(mergedPartsForPull);
-          const orderedPartialKeys = Object.keys(partialSnap).sort(
+        // Non-destructively merge ALL panels across Firestore + Neon PostgreSQL + Backup Relay
+        const baseMergeDefault = isMainAdminAccount ? INITIAL_SPPG_PROFILE : EMPTY_SPPG_PROFILE;
+        const firestoreSnap =
+          firestorePartsList.length > 0
+            ? reassembleWorkspaceFromPartitions(firestorePartsList)
+            : null;
+        const neonSnap =
+          neonPartsLoaded.length > 0
+            ? reassembleWorkspaceFromPartitions(neonPartsLoaded)
+            : null;
+
+        let combinedRemoteSnap: Partial<UserWorkspaceSnapshot> | null = null;
+        const mergeCandidate = (candidate: Partial<UserWorkspaceSnapshot> | null) => {
+          if (!candidate) return;
+          if (!combinedRemoteSnap) {
+            combinedRemoteSnap = { ...candidate };
+            return;
+          }
+          combinedRemoteSnap = nonDestructiveMergeWorkspaces(
+            {
+              ...combinedRemoteSnap,
+              schemaVersion: WORKSPACE_SCHEMA_VERSION,
+              updatedAtMs: Date.now(),
+              profile: combinedRemoteSnap.profile || baseMergeDefault,
+            },
+            candidate,
+            baseMergeDefault,
+            { authoritativeCurrent: false }
+          );
+        };
+        // Merge Neon + Backup + Firestore non-destructively (preserving filled panels, dates, locks, logos, archives, sandbox, IKSS, SOP & nota)
+        mergeCandidate(firestoreSnap);
+        mergeCandidate(neonSnap);
+        mergeCandidate(backupWsLoaded);
+
+        if (combinedRemoteSnap) {
+          const orderedCombinedKeys = Object.keys(combinedRemoteSnap).sort(
             (a, b) => (keyOrderPriority[a] ?? 99) - (keyOrderPriority[b] ?? 99)
           );
-          for (const k of orderedPartialKeys) {
-            if (k === "schemaVersion" || k === "updatedAtMs") continue;
-            const val = (partialSnap as Record<string, any>)[k];
+          for (const k of orderedCombinedKeys) {
+            if (k === "schemaVersion" || k === "updatedAtMs" || k === "uid" || k === "email") continue;
+            const val = (combinedRemoteSnap as Record<string, any>)[k];
             if (val !== undefined && val !== null) {
               pushFetchedEntry(k, val);
             }
@@ -4512,7 +4559,7 @@ export default function App() {
 
         const shouldFetchLegacyFallback =
           !usePartitionPull ||
-          (metaInfo?.forceAllPartitions && mergedPartsForPull.length === 0);
+          (metaInfo?.forceAllPartitions && !combinedRemoteSnap);
 
         if (shouldFetchLegacyFallback && cleanKeys.length > 0) {
           const legacyFetched = await Promise.all(
@@ -4532,6 +4579,7 @@ export default function App() {
         }
 
         let updatedAny = false;
+        let touchedPoolOrDates = false;
         let nextDatesRef: string[] | undefined = profileRef.current?.periodeDates;
         const rawMirrorCap = isDemoUser ? 1_500_000 : 160_000;
 
@@ -4543,19 +4591,47 @@ export default function App() {
           if (pendingDirtyKeysRef.current.has(key) && key !== "profile") {
             continue;
           }
-          const isProfileHydrationGap =
-            key === "profile" &&
-            typeof data === "object" &&
-            Boolean(
-              data.idSPPG?.trim() ||
-                data.namaLembaga?.trim() ||
-                data.namaKepala?.trim() ||
-                data.isLocked
-            ) &&
-            (!profileRef.current?.idSPPG?.trim() ||
-              !profileRef.current?.namaLembaga?.trim() ||
-              Boolean(data.isLocked && !profileRef.current?.isLocked));
-          if (!isProfileHydrationGap && syncedBaselineRef.current[key] === incomingSerialized) {
+          const isHydrationGap = (() => {
+            if (key === "profile" && typeof data === "object") {
+              return (
+                Boolean(
+                  data.idSPPG?.trim() ||
+                    data.namaLembaga?.trim() ||
+                    data.namaKepala?.trim() ||
+                    data.isLocked
+                ) &&
+                (!profileRef.current?.idSPPG?.trim() ||
+                  !profileRef.current?.namaLembaga?.trim() ||
+                  Boolean(data.isLocked && !profileRef.current?.isLocked))
+              );
+            }
+            if (key === "kopLeftLogo" && typeof data === "string") {
+              return Boolean(data.trim()) && !kopLeftLogoRef.current;
+            }
+            if (key === "kopRightLogo" && typeof data === "string") {
+              return Boolean(data.trim()) && !kopRightLogoRef.current;
+            }
+            if (key === "harianPmByDate" && typeof data === "object") {
+              return Object.keys(data).length > Object.keys(harianPmByDateRef.current || {}).length;
+            }
+            if (key === "foodCostByDate" && typeof data === "object") {
+              return Object.keys(data).length > Object.keys(foodCostByDateRef.current || {}).length;
+            }
+            if (key === "savedPeriods" && Array.isArray(data)) {
+              return data.length > (savedPeriodsRef.current?.length || 0);
+            }
+            if (key === "docArchives" && Array.isArray(data)) {
+              return data.length > (docArchivesRef.current?.length || 0);
+            }
+            if (key === "cekGiziItems" && Array.isArray(data)) {
+              return data.length > (cekGiziItemsRef.current?.length || 0);
+            }
+            if (key === "handbookCover" && typeof data === "object") {
+              return !handbookCoverRef.current;
+            }
+            return false;
+          })();
+          if (!isHydrationGap && syncedBaselineRef.current[key] === incomingSerialized) {
             continue;
           }
 
@@ -4586,6 +4662,7 @@ export default function App() {
             profileRef.current = finalMerged;
             setProfile(finalMerged);
             nextDatesRef = finalMerged.periodeDates;
+            touchedPoolOrDates = true;
             safeWriteStorage("sisper_profile", JSON.stringify(finalMerged));
             updatedAny = true;
           } else if (key === "sekolah" && Array.isArray(data)) {
@@ -4643,6 +4720,7 @@ export default function App() {
             syncedBaselineRef.current.harianPmByDate = incomingSerialized;
             harianPmByDateRef.current = nextMap;
             setHarianPmByDate(nextMap);
+            touchedPoolOrDates = true;
             const nextSerialized = JSON.stringify(nextMap);
             if (nextSerialized.length < rawMirrorCap) {
               safeWriteStorage("sisper_harian_pm_by_date", nextSerialized);
@@ -4664,6 +4742,7 @@ export default function App() {
             syncedBaselineRef.current.menu = incomingSerialized;
             masterMenuRef.current = nextMenu;
             setMasterMenu(nextMenu);
+            touchedPoolOrDates = true;
             safeWriteStorage("sisper_menu", JSON.stringify(nextMenu));
             updatedAny = true;
           } else if (key === "foodCost" && Array.isArray(data)) {
@@ -4708,6 +4787,7 @@ export default function App() {
             syncedBaselineRef.current.foodCostByDate = incomingSerialized;
             foodCostByDateRef.current = nextMap;
             setFoodCostByDate(nextMap);
+            touchedPoolOrDates = true;
             const nextSer = JSON.stringify(nextMap);
             if (nextSer.length < rawMirrorCap) {
               safeWriteStorage("sisper_food_cost_by_date", nextSer);
@@ -4817,26 +4897,31 @@ export default function App() {
           } else if (key === "kopConfig" && typeof data === "object") {
             const nextKopCfg = mergeKopConfigSafe(data);
             syncedBaselineRef.current.kopConfig = incomingSerialized;
+            kopConfigRef.current = nextKopCfg;
             setKopConfig(nextKopCfg);
             safeWriteStorage("sisper_kop_config", JSON.stringify(nextKopCfg));
             updatedAny = true;
           } else if (key === "kopLine1" && typeof data === "string") {
             syncedBaselineRef.current.kopLine1 = data;
+            kopLine1Ref.current = data;
             setKopLine1(data);
             safeWriteStorage("kop_line1", data);
             updatedAny = true;
           } else if (key === "kopLine2" && typeof data === "string") {
             syncedBaselineRef.current.kopLine2 = data;
+            kopLine2Ref.current = data;
             setKopLine2(data);
             safeWriteStorage("kop_line2", data);
             updatedAny = true;
           } else if (key === "kopLine3" && typeof data === "string") {
             syncedBaselineRef.current.kopLine3 = data;
+            kopLine3Ref.current = data;
             setKopLine3(data);
             safeWriteStorage("kop_line3", data);
             updatedAny = true;
           } else if (key === "kopLine4" && typeof data === "string") {
             syncedBaselineRef.current.kopLine4 = data;
+            kopLine4Ref.current = data;
             setKopLine4(data);
             safeWriteStorage("kop_line4", data);
             updatedAny = true;
@@ -4857,17 +4942,20 @@ export default function App() {
             updatedAny = true;
           } else if (key === "leftLogoCrop" && typeof data === "object") {
             syncedBaselineRef.current.leftLogoCrop = incomingSerialized;
+            leftLogoCropRef.current = data;
             setLeftLogoCrop(data);
             safeWriteStorage("kop_left_logo_crop", incomingSerialized);
             updatedAny = true;
           } else if (key === "rightLogoCrop" && typeof data === "object") {
             syncedBaselineRef.current.rightLogoCrop = incomingSerialized;
+            rightLogoCropRef.current = data;
             setRightLogoCrop(data);
             safeWriteStorage("kop_right_logo_crop", incomingSerialized);
             updatedAny = true;
           } else if (key === "paperSize") {
             const p = data === "F4" ? "F4" : "A4";
             syncedBaselineRef.current.paperSize = p;
+            paperSizeRef.current = p;
             setPaperSize(p);
             safeWriteStorage("kop_paper_size", p);
             updatedAny = true;
@@ -4875,17 +4963,20 @@ export default function App() {
             const num = Number(data);
             if (Number.isFinite(num) && num >= 0) {
               syncedBaselineRef.current.bumbuPct = JSON.stringify(num);
+              bumbuPctRef.current = num;
               setBumbuPct(num);
               safeWriteStorage("sisper_bumbu_pct", String(num));
               updatedAny = true;
             }
           } else if (key === "savedPeriods" && Array.isArray(data)) {
             syncedBaselineRef.current.savedPeriods = incomingSerialized;
+            savedPeriodsRef.current = data;
             setSavedPeriods(data);
             safeWriteStorage("sisper_saved_periods", incomingSerialized);
             updatedAny = true;
           } else if (key === "docArchives" && Array.isArray(data)) {
             syncedBaselineRef.current.docArchives = incomingSerialized;
+            docArchivesRef.current = data;
             setDocArchives(data);
             if (incomingSerialized.length < rawMirrorCap) {
               safeWriteStorage("sisper_doc_archives", incomingSerialized);
@@ -4893,10 +4984,53 @@ export default function App() {
             updatedAny = true;
           } else if (key === "cekGiziItems" && Array.isArray(data)) {
             syncedBaselineRef.current.cekGiziItems = incomingSerialized;
+            cekGiziItemsRef.current = data;
             setCekGiziItems(data);
             safeWriteStorage("sisper_cek_gizi_items", incomingSerialized);
             updatedAny = true;
           }
+        }
+
+        // Re-hydrate active visible PM & Food Cost views from merged date pools using resolved planned dates
+        if (touchedPoolOrDates && updatedAny) {
+          const resolvedDatesNow = resolvePlannedDates(
+            nextDatesRef || profileRef.current?.periodeDates,
+            ensureMasterMenuPlans(
+              masterMenuRef.current || EMPTY_MASTER_MENU,
+              nextDatesRef || profileRef.current?.periodeDates
+            ).scheduleConfig
+          );
+          const nextActivePm = hydrateActiveHarianPmFromPool(
+            harianPmByDateRef.current,
+            normalizeHarianPM(harianPMRef.current || EMPTY_HARIAN_PM),
+            resolvedDatesNow
+          );
+          harianPMRef.current = nextActivePm;
+          setHarianPM(nextActivePm);
+          const nextActiveFc = hydrateActiveFoodCostFromPool(
+            foodCostByDateRef.current,
+            foodCostDaysRef.current || EMPTY_FOOD_COST_DAYS,
+            resolvedDatesNow
+          );
+          foodCostDaysRef.current = nextActiveFc;
+          setFoodCostDays(nextActiveFc);
+
+          // If user wasn't manually locked on a tab and profile just hydrated as complete, show Dashboard
+          try {
+            const tabManuallyChosen = sessionStorage.getItem("sisper_user_tab_chosen") === "true";
+            if (
+              !tabManuallyChosen &&
+              resolveOnboardingStep(profileRef.current, isMainAdminAccount, false) === null
+            ) {
+              setActiveTab((cur) => (cur === "sppg" ? "dashboard" : cur));
+            }
+          } catch {}
+        }
+
+        if (updatedAny) {
+          try {
+            window.dispatchEvent(new CustomEvent("sisper:remote-ikss-photos-refresh"));
+          } catch {}
         }
 
         if (nonce) {

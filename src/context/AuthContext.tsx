@@ -956,6 +956,41 @@ export const isEmbeddedInIframe = (): boolean => {
   }
 };
 
+export const isMobileBrowser = (): boolean => {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+};
+
+export const isAndroidDevice = (): boolean => {
+  if (typeof navigator === "undefined") return false;
+  return /Android/i.test(navigator.userAgent || "");
+};
+
+export const isInAppBrowser = (): boolean => {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  // Restricted WebViews / in-app browsers where Google OAuth popups often stall blank white or fail
+  return (
+    /FBAN|FBAV|FB_IAB|Instagram|Line\/|MicroMessenger|WhatsApp|Telegram|Twitter|Snapchat|TikTok|BytedanceWebview|GSA\/|; wv\)/i.test(
+      ua
+    ) ||
+    (/Android/i.test(ua) && /Version\/\d+\.\d+/i.test(ua) && !/Chrome\/(?!.*wv)/i.test(ua))
+  );
+};
+
+export const buildOpenInChromeIntentUrl = (): string => {
+  if (typeof window === "undefined") return "#";
+  try {
+    const clean = new URL(window.location.href);
+    const hostAndPath = `${clean.host}${clean.pathname}${clean.search}${clean.hash}`;
+    const fallback = encodeURIComponent(clean.toString());
+    return `intent://${hostAndPath}#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=${fallback};end`;
+  } catch {
+    return window.location.href;
+  }
+};
+
 export const buildNewTabGoogleAuthUrl = (): string => {
   if (typeof window === "undefined") return "#";
   try {
@@ -2128,6 +2163,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             setAppCheckStatus(freshAppCheck);
           }
           setAuthError(freshAppCheck?.appCheckEnforced ? "APP_CHECK_REQUIRED" : "INTERNAL_AUTH_ERROR");
+        } else if (
+          code === "auth/missing-initial-state" ||
+          code === "auth/web-storage-unsupported" ||
+          rawMsg.toLowerCase().includes("missing initial state")
+        ) {
+          setAuthError("MOBILE_STORAGE_BLOCKED");
+        } else if (code === "auth/redirect-cancelled-by-user") {
+          setAuthError(
+            "Proses login Google dibatalkan. Ketuk kembali tombol Masuk atau buka melalui browser Chrome/Safari utama."
+          );
         } else {
           console.warn("Google Sign-In redirect result error:", code || rawMsg);
           setAuthError(rawMsg);
@@ -2989,6 +3034,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
           console.warn("Google Sign-In popup blocked inside embedded iframe:", code || rawMsg);
           friendlyError = "IFRAME_BLOCKED";
+        } else if (
+          code === "auth/missing-initial-state" ||
+          code === "auth/web-storage-unsupported" ||
+          rawMsg.toLowerCase().includes("missing initial state")
+        ) {
+          friendlyError = "MOBILE_STORAGE_BLOCKED";
+        } else if (
+          rawMsg.toLowerCase().includes("disallowed_useragent") ||
+          code === "auth/operation-not-supported-in-this-environment"
+        ) {
+          friendlyError = "IN_APP_BROWSER_BLOCKED";
         } else if (
           code === "auth/network-request-failed" ||
           rawMsg.includes("network-request-failed")

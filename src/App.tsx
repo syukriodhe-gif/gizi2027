@@ -144,6 +144,10 @@ import {
   clearPerUserWorksheetStorage,
   clearCloudPayloadCacheForUser,
   isEmbeddedInIframe,
+  isMobileBrowser,
+  isAndroidDevice,
+  isInAppBrowser,
+  buildOpenInChromeIntentUrl,
   buildNewTabGoogleAuthUrl,
 } from "./context/AuthContext.tsx";
 import {
@@ -8092,8 +8096,16 @@ export default function App() {
     const isIframeBlocked = authError === "IFRAME_BLOCKED";
     const isNetworkAuthError = authError === "NETWORK_AUTH_ERROR";
     const isInternalAuthError = authError === "INTERNAL_AUTH_ERROR";
+    const isMobileStorageBlocked = authError === "MOBILE_STORAGE_BLOCKED";
+    const isInAppBlockedErr = authError === "IN_APP_BROWSER_BLOCKED";
     const isEmbeddedIframe = isEmbeddedInIframe();
+    const isMobile = isMobileBrowser();
+    const isAndroid = isAndroidDevice();
+    const isInAppWebView = isInAppBrowser();
+    const openInChromeUrl = buildOpenInChromeIntentUrl();
     const newTabAuthUrl = buildNewTabGoogleAuthUrl();
+    const currentPageUrl =
+      typeof window !== "undefined" ? window.location.href : "https://gizi2027-2sor.vercel.app/";
     const isUnauthorizedDomain =
       authError === "UNAUTHORIZED_DOMAIN" ||
       (domainAuthInfo.checked && !domainAuthInfo.isAuthorized);
@@ -8419,7 +8431,51 @@ export default function App() {
                 </div>
               )}
 
-              {authError && authError !== "UNAUTHORIZED_DOMAIN" && authError !== "APP_CHECK_REQUIRED" && (
+              {(isInAppWebView || isInAppBlockedErr || isMobileStorageBlocked) && (
+                <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 text-xs text-amber-950 space-y-2.5">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="font-bold leading-snug">
+                        Gunakan Browser Utama (Chrome / Safari) untuk Login Google
+                      </p>
+                      <p className="text-[11px] text-amber-900 leading-relaxed">
+                        {isMobileStorageBlocked
+                          ? "Browser ponsel ini membatasi penyimpanan sementara saat kembali dari halaman login Google. Buka tautan ini langsung di Chrome atau Safari lalu login kembali."
+                          : "Browser dalam aplikasi (seperti WhatsApp, Telegram, atau pratinjau tautan) sering menampilkan layar putih saat login Google. Buka langsung di Chrome atau Safari."}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {isAndroid ? (
+                      <a
+                        href={openInChromeUrl}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] bg-[#112461] hover:bg-[#193382] text-white font-bold rounded-xl text-xs transition"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Buka di Chrome</span>
+                      </a>
+                    ) : (
+                      <span className="text-[11px] font-semibold text-amber-900">
+                        Ketuk ikon bagikan / titik tiga lalu pilih Buka di Safari/Chrome.
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyCurrentDomain(currentPageUrl)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] bg-white hover:bg-amber-100/60 text-amber-950 border border-amber-300 font-bold rounded-xl text-xs transition cursor-pointer"
+                    >
+                      <span>{domainCopied ? "Tautan Disalin" : "Salin Tautan"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {authError &&
+                authError !== "UNAUTHORIZED_DOMAIN" &&
+                authError !== "APP_CHECK_REQUIRED" &&
+                authError !== "IN_APP_BROWSER_BLOCKED" &&
+                authError !== "MOBILE_STORAGE_BLOCKED" && (
                 <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 text-xs text-rose-900 space-y-2.5">
                   <div className="flex items-start justify-between gap-3">
                     <div className="flex items-start gap-2">
@@ -8495,24 +8551,50 @@ export default function App() {
                     </>
                   )}
                 </button>
-                {isGoogleSigningIn && googleSignInElapsedSec >= 7 && (
+                {isGoogleSigningIn && googleSignInElapsedSec >= 4 && (
                   <div className="bg-amber-50 border border-amber-200 rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900">
                     <span className="font-medium">
-                      Jendela pemilihan akun Google belum muncul atau sudah ditutup?
+                      Jendela login Google tampak putih atau belum muncul?
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        cancelPendingGoogleSignIn();
-                        googleSignInClickLockRef.current = false;
-                        setIsGoogleSigningIn(false);
-                        setGoogleSignInElapsedSec(0);
-                      }}
-                      className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[11px] transition cursor-pointer shrink-0"
-                    >
-                      Batalkan &amp; Coba Lagi
-                    </button>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!isEmbeddedIframe && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            cancelPendingGoogleSignIn();
+                            googleSignInClickLockRef.current = false;
+                            setIsGoogleSigningIn(false);
+                            setGoogleSignInElapsedSec(0);
+                            void signInWithGoogleRedirect();
+                          }}
+                          className="px-2.5 py-1.5 min-h-[36px] bg-[#112461] hover:bg-[#193382] text-white font-bold rounded-lg text-[11px] transition cursor-pointer shrink-0"
+                        >
+                          Coba via Redirect
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          cancelPendingGoogleSignIn();
+                          googleSignInClickLockRef.current = false;
+                          setIsGoogleSigningIn(false);
+                          setGoogleSignInElapsedSec(0);
+                        }}
+                        className="px-2.5 py-1.5 min-h-[36px] bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-lg text-[11px] transition cursor-pointer shrink-0"
+                      >
+                        Batalkan
+                      </button>
+                    </div>
                   </div>
+                )}
+                {isMobile && !isEmbeddedIframe && !isGoogleSigningIn && (
+                  <button
+                    type="button"
+                    onClick={() => void signInWithGoogleRedirect()}
+                    className="w-full py-2.5 px-4 min-h-[42px] bg-white hover:bg-slate-50 text-[#112461] border border-slate-200 font-bold rounded-xl text-xs transition cursor-pointer"
+                  >
+                    Alternatif HP: Masuk via Redirect Halaman Penuh
+                  </button>
                 )}
                 {isEmbeddedIframe && !authError && (
                   <p className="text-[11px] text-slate-600 text-center bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 leading-snug">

@@ -902,12 +902,7 @@ export default function AdminPanel({
     (firebaseAuthUser?.uid && isMainAdminEmail(firebaseAuthUser.email)) ||
       (authUser?.uid && authUser.uid !== "demo_user_5min" && isMainAdminEmail(activeVerifiedEmail))
   );
-  const isPromotedAdminSession = Boolean(
-    (firebaseAuthUser?.uid || (authUser?.uid && authUser.uid !== "demo_user_5min")) &&
-      authUserProfile?.peran === "ADMIN" &&
-      isWithinUserAccessWindow(authUserProfile)
-  );
-  const isAuthorizedAdminSession = isMainAdminSession || isPromotedAdminSession;
+  const isAuthorizedAdminSession = isMainAdminSession;
 
   const [users, setUsers] = useState<any[]>(() =>
     mergeDeduplicatedUsers({ localCached: readLocalCachedUsers() })

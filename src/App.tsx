@@ -1155,12 +1155,11 @@ export default function App() {
   isDemoUserRef.current = isDemoUser;
   markCloudCommitPendingRef.current = markCloudCommitPending;
 
-  // Strict non-admin guarantee: only Main Admin OR active Admin-promoted accounts (verified via Firestore) get Panel Admin access
+  // Strict admin guarantee: ONLY syukriyusuf00@gmail.com gets Panel Admin visibility & access
   const isAdminUser = Boolean(
     !isDemoUser &&
       user &&
-      (isMainAdminEmail(user.email) ||
-        (userProfile?.peran === "ADMIN" && isWithinUserAccessWindow(userProfile)))
+      isMainAdminEmail(user.email)
   );
 
   useEffect(() => {

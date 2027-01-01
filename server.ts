@@ -356,8 +356,6 @@ const GLOBAL_ACCESS_RESET_FLOOR_MS = Date.parse(GLOBAL_ACCESS_RESET_FLOOR_ISO);
 const REVOKED_ACCESS_WAITING_NOTE =
   "Akses diputus oleh Admin — silakan ajukan / minta akses kembali terlebih dahulu";
 const MAIN_ADMIN_EMAILS = new Set([
-  "syukriyusuf82@gmail.com",
-  "sukriyusuf82@gmail.com",
   "syukriyusuf00@gmail.com",
 ]);
 
@@ -2997,35 +2995,11 @@ const parseEpochMs = (val: unknown): number => {
 };
 
 const checkServerVerifiedAdmin = async (
-  uid: string,
+  _uid: string,
   email: string,
-  idToken: string
+  _idToken: string
 ): Promise<boolean> => {
-  if (isProtectedMainAdminEmail(email)) return true;
-  if (!uid || !idToken) return false;
-
-  const now = Date.now();
-  const cached = verifiedAdminRoleCache.get(uid);
-  if (cached && cached.expiresAt > now) {
-    return cached.isAdmin;
-  }
-
-  const fsDoc = await fetchAuthoritativeUserDocFromFirestore(uid, idToken);
-  const approvedMs = parseEpochMs(fsDoc?.approvedAt);
-  const isPromotedAdmin = Boolean(
-    fsDoc &&
-      fsDoc.peran === "ADMIN" &&
-      (!fsDoc.statusPersetujuan || fsDoc.statusPersetujuan === "aktif") &&
-      approvedMs >= activeAccessResetFloorMs
-  );
-  if (verifiedAdminRoleCache.size > 500) {
-    verifiedAdminRoleCache.clear();
-  }
-  verifiedAdminRoleCache.set(uid, {
-    isAdmin: isPromotedAdmin,
-    expiresAt: now + 30_000,
-  });
-  return isPromotedAdmin;
+  return isProtectedMainAdminEmail(email);
 };
 
 const invalidateAdminVerificationCacheForUid = (uid?: string) => {

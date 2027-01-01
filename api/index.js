@@ -3530,8 +3530,6 @@ var GLOBAL_ACCESS_RESET_FLOOR_ISO = "2026-11-24T11:38:00.000Z";
 var GLOBAL_ACCESS_RESET_FLOOR_MS = Date.parse(GLOBAL_ACCESS_RESET_FLOOR_ISO);
 var REVOKED_ACCESS_WAITING_NOTE = "Akses diputus oleh Admin \u2014 silakan ajukan / minta akses kembali terlebih dahulu";
 var MAIN_ADMIN_EMAILS = /* @__PURE__ */ new Set([
-  "syukriyusuf82@gmail.com",
-  "sukriyusuf82@gmail.com",
   "syukriyusuf00@gmail.com"
 ]);
 var VALID_AUDIT_CATEGORIES = /* @__PURE__ */ new Set([
@@ -5045,27 +5043,8 @@ var parseEpochMs = (val) => {
   const ms = Date.parse(val.trim());
   return Number.isNaN(ms) ? 0 : ms;
 };
-var checkServerVerifiedAdmin = async (uid, email, idToken) => {
-  if (isProtectedMainAdminEmail(email)) return true;
-  if (!uid || !idToken) return false;
-  const now = Date.now();
-  const cached = verifiedAdminRoleCache.get(uid);
-  if (cached && cached.expiresAt > now) {
-    return cached.isAdmin;
-  }
-  const fsDoc = await fetchAuthoritativeUserDocFromFirestore(uid, idToken);
-  const approvedMs = parseEpochMs(fsDoc?.approvedAt);
-  const isPromotedAdmin = Boolean(
-    fsDoc && fsDoc.peran === "ADMIN" && (!fsDoc.statusPersetujuan || fsDoc.statusPersetujuan === "aktif") && approvedMs >= activeAccessResetFloorMs
-  );
-  if (verifiedAdminRoleCache.size > 500) {
-    verifiedAdminRoleCache.clear();
-  }
-  verifiedAdminRoleCache.set(uid, {
-    isAdmin: isPromotedAdmin,
-    expiresAt: now + 3e4
-  });
-  return isPromotedAdmin;
+var checkServerVerifiedAdmin = async (_uid, email, _idToken) => {
+  return isProtectedMainAdminEmail(email);
 };
 var invalidateAdminVerificationCacheForUid = (uid) => {
   if (uid) {

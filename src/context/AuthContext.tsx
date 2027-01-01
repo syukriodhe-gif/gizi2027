@@ -1100,7 +1100,7 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const isMainAdminEmail = (email?: string | null) => {
   if (!email) return false;
   const lower = email.toLowerCase().trim();
-  return lower === "syukriyusuf82@gmail.com" || lower === "sukriyusuf82@gmail.com" || lower === "syukriyusuf00@gmail.com";
+  return lower === "syukriyusuf00@gmail.com";
 };
 
 export const isWithinUserAccessWindow = (profile: any): boolean => {
@@ -1560,7 +1560,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         const fallbackAdminProfile = {
           uid,
           id: uid,
-          email: lowerEmail || "syukriyusuf82@gmail.com",
+          email: lowerEmail || "syukriyusuf00@gmail.com",
           namaLengkap: currentUser.displayName || "LA ODE MUHAMMAD SUKRI YUSUF",
           profesi: "Administrator Utama",
           namaSPPG: "SPPG MUNA BARAT SAWERIGADI ONDOKE",
@@ -1599,7 +1599,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             ...(existingData || {}),
             uid,
             id: uid,
-            email: lowerEmail || existingData?.email || "syukriyusuf82@gmail.com",
+            email: lowerEmail || existingData?.email || "syukriyusuf00@gmail.com",
             peran: "ADMIN" as const,
             statusPersetujuan: "aktif" as const,
             authProvider: "google",
@@ -2298,8 +2298,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (
       activeUid === DEMO_UID ||
       userProfile?.isDemo ||
-      activeUid === "admin_sukriyusuf82" ||
-      activeUid === "admin_syukriyusuf82" ||
       isMainAdminEmail(activeEmail)
     ) {
       return;
@@ -3477,7 +3475,7 @@ const removeDeletedTenantEmail = (email: string) => {
       }
 
       const customUid = isAdminEmail
-        ? "admin_syukriyusuf82"
+        ? "admin_syukriyusuf00"
         : `custom_user_${lowerEmail.replace(/[^a-z0-9_-]/g, "_")}`;
 
       const userRef = doc(db, "users", customUid);
@@ -3514,7 +3512,7 @@ const removeDeletedTenantEmail = (email: string) => {
       const deviceRecord = await buildDeviceRecord({
         sessionState: "registering",
         userUid: customUid,
-        userEmail: isAdminEmail ? "syukriyusuf82@gmail.com" : lowerEmail,
+        userEmail: isAdminEmail ? "syukriyusuf00@gmail.com" : lowerEmail,
         userName: isAdminEmail ? "LA ODE MUHAMMAD SUKRI YUSUF" : formData.namaLengkap,
         namaSPPG: isAdminEmail ? "SPPG MUNA BARAT SAWERIGADI ONDOKE" : formData.namaSPPG,
         peran: isAdminEmail ? "ADMIN" : "USER",
@@ -3530,7 +3528,7 @@ const removeDeletedTenantEmail = (email: string) => {
 
       const profileData = {
         uid: customUid,
-        email: isAdminEmail ? "syukriyusuf82@gmail.com" : lowerEmail,
+        email: isAdminEmail ? "syukriyusuf00@gmail.com" : lowerEmail,
         namaLengkap: isAdminEmail ? "LA ODE MUHAMMAD SUKRI YUSUF" : formData.namaLengkap.trim(),
         profesi: isAdminEmail ? "AHLI GIZI" : formData.profesi.trim(),
         namaSPPG: isAdminEmail ? "SPPG MUNA BARAT SAWERIGADI ONDOKE" : formData.namaSPPG.trim(),
@@ -3628,7 +3626,7 @@ const removeDeletedTenantEmail = (email: string) => {
     }
 
     const customUid = isMainAdminEmail(lowerEmail)
-      ? "admin_syukriyusuf82"
+      ? "admin_syukriyusuf00"
       : (json.uid || `custom_user_${lowerEmail.replace(/[@.]/g, "_")}`);
     const userRef = doc(db, "users", customUid);
 
@@ -3753,7 +3751,7 @@ const removeDeletedTenantEmail = (email: string) => {
     try {
       const lowerEmail = email.toLowerCase().trim();
       const targetCustomUid = isMainAdminEmail(lowerEmail)
-        ? "admin_syukriyusuf82"
+        ? "admin_syukriyusuf00"
         : `custom_user_${lowerEmail.replace(/[@.]/g, "_")}`;
       const previousUid = localStorage.getItem("custom_logged_in_uid") || localStorage.getItem("sisper_loaded_uid");
       if (previousUid !== targetCustomUid) {
@@ -3762,7 +3760,7 @@ const removeDeletedTenantEmail = (email: string) => {
       
       // Main Admin MUST sign in via verified Google Firebase Auth (no local passwordless bypass)
       if (isMainAdminEmail(lowerEmail)) {
-        throw new Error("Akun Administrator Utama wajib masuk menggunakan tombol 'Masuk dengan Email Google Anda' (syukriyusuf82@gmail.com).");
+        throw new Error("Akun Administrator Utama wajib masuk menggunakan tombol 'Masuk dengan Email Google Anda' (syukriyusuf00@gmail.com).");
       }
 
       const customUid = `custom_user_${lowerEmail.replace(/[@.]/g, "_")}`;

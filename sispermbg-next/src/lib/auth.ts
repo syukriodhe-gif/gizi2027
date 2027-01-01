@@ -56,8 +56,13 @@ function verifySignedSessionCookie(rawValue: string | undefined): {
   }
 }
 
+export const SOLE_ADMIN_EMAIL = "syukriyusuf00@gmail.com";
+
 export function isAdminRole(ctx: ActiveWorkspaceContext): boolean {
-  return ctx.role === "ADMIN";
+  return (
+    ctx.role === "ADMIN" &&
+    ctx.email.toLowerCase().trim() === SOLE_ADMIN_EMAIL
+  );
 }
 
 /**

@@ -751,6 +751,17 @@ export default function IkssMenuTab({
     tombstones: {},
     photoUpdatedAt: {},
   });
+  const plannedDatesRef = useRef<string[]>(effectiveDates);
+  plannedDatesRef.current = effectiveDates;
+  const photoDatesRef = useRef<Record<string, string>>({});
+  const buildCloudPhotoMeta = useCallback(
+    (meta: IkssPhotoMeta): IkssPhotoMeta => ({
+      ...meta,
+      plannedDates: (plannedDatesRef.current || []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)),
+      photoDates: { ...photoDatesRef.current },
+    }),
+    []
+  );
   const cloudSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bulkInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -920,7 +931,7 @@ export default function IkssMenuTab({
 
           if (mergedResult.keysNeedingUpload.length > 0 && isCloudActive) {
             setSyncState("saving");
-            saveIkssPhotosToCloud(cloudUserId, mergedResult.mergedPhotos, mergedMeta)
+            saveIkssPhotosToCloud(cloudUserId, mergedResult.mergedPhotos, buildCloudPhotoMeta(mergedMeta))
               .then(async (res) => {
                 if (res?.ok) {
                   const cleanMeta: IkssPhotoMeta = { ...photoMetaRef.current, dirtyKeys: [] };
@@ -941,7 +952,7 @@ export default function IkssMenuTab({
         } else if (Object.keys(mergedLocal).length > 0 && isCloudActive) {
           // Cloud has no photo record yet — push local photos safely so they survive cache clear / other devices
           setSyncState("saving");
-          saveIkssPhotosToCloud(cloudUserId, mergedLocal, nextLocalMeta)
+          saveIkssPhotosToCloud(cloudUserId, mergedLocal, buildCloudPhotoMeta(nextLocalMeta))
             .then(async (res) => {
               if (res?.ok) {
                 const cleanMeta: IkssPhotoMeta = { ...photoMetaRef.current, dirtyKeys: [] };
@@ -1030,7 +1041,7 @@ export default function IkssMenuTab({
       saveIkssPhotoMetaLocal(scope, nextMeta),
     ]).then(() => {
       if (isCloudActive && cloudUserId && cloudUserId !== "local") {
-        saveIkssPhotosToCloud(cloudUserId, merged, nextMeta)
+        saveIkssPhotosToCloud(cloudUserId, merged, buildCloudPhotoMeta(nextMeta))
           .then(async (res) => {
             if (res?.ok) {
               const cleanMeta: IkssPhotoMeta = { ...photoMetaRef.current, dirtyKeys: [] };
@@ -1112,7 +1123,7 @@ export default function IkssMenuTab({
       }
 
       const pushAndMark = async () => {
-        const res = await saveIkssPhotosToCloud(cloudUserId, nextPhotos, photoMetaRef.current);
+        const res = await saveIkssPhotosToCloud(cloudUserId, nextPhotos, buildCloudPhotoMeta(photoMetaRef.current));
         if (res.ok) {
           const syncedSet = new Set(changedKeys || []);
           (deletedKeys || []).forEach((dk) => syncedSet.add(dk));
@@ -1165,7 +1176,7 @@ export default function IkssMenuTab({
       const res = await saveIkssPhotosToCloud(
         cloudUserId,
         photoMapRef.current,
-        photoMetaRef.current
+        buildCloudPhotoMeta(photoMetaRef.current)
       ).catch(() => ({ ok: false }));
       if (res.ok) {
         const cleanMeta: IkssPhotoMeta = { ...photoMetaRef.current, dirtyKeys: [] };
@@ -1208,7 +1219,7 @@ export default function IkssMenuTab({
           void saveIkssPhotosToCloud(
             cloudUserId,
             photoMapRef.current,
-            photoMetaRef.current
+            buildCloudPhotoMeta(photoMetaRef.current)
           ).catch(() => {});
         }
       }
@@ -2193,6 +2204,18 @@ export default function IkssMenuTab({
     photoMap,
     hasIdentityOverride,
   ]);
+
+  const latestPhotoDatesMap: Record<string, string> = {};
+  for (const ws of worksheetsComputed) {
+    for (const row of ws.baseDailyRows) {
+      const isoDate = (row.dateStr || "").trim().slice(0, 10);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(isoDate)) {
+        if (row.photoKey) latestPhotoDatesMap[row.photoKey] = isoDate;
+        if (row.legacyPhotoKey) latestPhotoDatesMap[row.legacyPhotoKey] = isoDate;
+      }
+    }
+  }
+  photoDatesRef.current = latestPhotoDatesMap;
 
   const activeWs =
     worksheetsComputed.find((w) => w.config.id === activeWorksheetId) || worksheetsComputed[0];

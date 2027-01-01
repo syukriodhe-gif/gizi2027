@@ -33,11 +33,13 @@ import {
   isNeonConfigured,
   listNeonComments,
   listNeonUsers,
+  loadUserIkssMediaFromNeon,
   loadWorkspaceFromNeon,
   registerNeonUserLogin,
   resetNeonUserData,
   setupNeonSchema,
   syncPartitionsToNeon,
+  syncUserIkssMediaToNeon,
   updateNeonUserAccess,
 } from "./server/neonDb.ts";
 
@@ -5726,7 +5728,7 @@ export async function createApp(options?: {
   const MEDIA_BACKUP_BASE_DIR = path.resolve("/tmp", "sispermbg_media_backups_v1");
   const MEDIA_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
   const MEDIA_MAX_PHOTOS_PER_USER = 160;
-  const MEDIA_MAX_SINGLE_PHOTO_CHARS = 240_000;
+  const MEDIA_MAX_SINGLE_PHOTO_CHARS = 1_500_000;
   const MEDIA_KEY_REGEX = /^[a-zA-Z0-9_.:-]{1,140}$/;
   const mediaBackupCache = new Map<
     string,
@@ -5879,10 +5881,41 @@ export async function createApp(options?: {
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const rec = readUserMediaRecord(requestedUid);
+      const rec = readUserMediaRecord(requestedUid) || {
+        photos: {},
+        tombstones: {},
+        photoUpdatedAt: {},
+        updatedAtMs: 0,
+      };
+      let neonOk = false;
+      if (isNeonConfigured()) {
+        const neonMedia = await loadUserIkssMediaFromNeon(requestedUid);
+        if (neonMedia.ok) {
+          neonOk = true;
+          const mergedPhotos: Record<string, string> = { ...rec.photos };
+          const mergedPhotoUpdatedAt: Record<string, number> = { ...rec.photoUpdatedAt };
+          const tombstones = rec.tombstones || {};
+          for (const [k, dataUrl] of Object.entries(neonMedia.photos)) {
+            if (!MEDIA_KEY_REGEX.test(k)) continue;
+            const neonTs = Number(neonMedia.photoUpdatedAt[k]) || 0;
+            const localTs = Number(mergedPhotoUpdatedAt[k]) || 0;
+            const delTs = Number(tombstones[k]) || 0;
+            if (delTs > neonTs) continue;
+            if (!mergedPhotos[k] || neonTs >= localTs) {
+              mergedPhotos[k] = dataUrl;
+              mergedPhotoUpdatedAt[k] = Math.max(neonTs, localTs);
+            }
+          }
+          rec.photos = mergedPhotos;
+          rec.photoUpdatedAt = mergedPhotoUpdatedAt;
+          rec.updatedAtMs = Math.max(rec.updatedAtMs || 0, ...Object.values(mergedPhotoUpdatedAt), 0);
+          mediaBackupCache.set(requestedUid, rec);
+        }
+      }
       res.json({
         ok: true,
-        media: rec || { photos: {}, tombstones: {}, photoUpdatedAt: {}, updatedAtMs: 0 },
+        neonOk,
+        media: rec,
       });
     } catch (err: any) {
       console.error("[MediaBackup GET Error]:", err);
@@ -5985,12 +6018,59 @@ export async function createApp(options?: {
         }
       }
 
+      const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+      const plannedDates: string[] = Array.isArray(body.plannedDates)
+        ? body.plannedDates
+            .slice(0, 62)
+            .map((d: unknown) => String(d || "").trim().slice(0, 10))
+            .filter((d: string) => ISO_DATE_RE.test(d))
+        : [];
+      const photoDates: Record<string, string> = {};
+      if (body.photoDates && typeof body.photoDates === "object" && !Array.isArray(body.photoDates)) {
+        let count = 0;
+        for (const [k, v] of Object.entries(body.photoDates)) {
+          if (count >= 500) break;
+          const dateVal = String(v || "").trim().slice(0, 10);
+          if (MEDIA_KEY_REGEX.test(k) && ISO_DATE_RE.test(dateVal)) {
+            photoDates[k] = dateVal;
+            count += 1;
+          }
+        }
+      }
+
+      let neonOk = false;
+      let neonSavedCount = 0;
+      let neonDeletedCount = 0;
+      let neonError: string | undefined;
+      if (isNeonConfigured()) {
+        const neonRes = await syncUserIkssMediaToNeon({
+          userId: requestedUid,
+          email: requestedUid === verified.uid ? verified.email : undefined,
+          role: requestedUid === verified.uid && verified.isAdmin ? "ADMIN" : "USER",
+          photos: mergedPhotos,
+          tombstones: mergedTombstones,
+          photoUpdatedAt: mergedPhotoUpdatedAt,
+          photoDates,
+          plannedDates,
+        });
+        neonOk = neonRes.ok;
+        neonSavedCount = neonRes.savedCount;
+        neonDeletedCount = neonRes.deletedCount;
+        if (!neonRes.ok && neonRes.error) {
+          neonError = neonRes.error;
+        }
+      }
+
       const supabaseMirrored = false;
 
       res.json({
         ok: true,
         savedCount: Object.keys(mergedPhotos).length,
         updatedAtMs: nextRecord.updatedAtMs,
+        neonOk,
+        neonSavedCount,
+        neonDeletedCount,
+        ...(neonError ? { neonError } : {}),
         supabaseMirrored,
       });
     } catch (err: any) {

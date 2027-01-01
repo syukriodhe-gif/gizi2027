@@ -21,6 +21,8 @@ export interface IkssPhotoMeta {
   dirtyKeys: string[];
   tombstones: Record<string, number>;
   photoUpdatedAt: Record<string, number>;
+  photoDates?: Record<string, string>;
+  plannedDates?: string[];
 }
 
 interface PhotoManifest {
@@ -466,6 +468,8 @@ async function pushMediaToServerBackup(
           photos: cleanPhotos,
           tombstones: meta?.tombstones || {},
           photoUpdatedAt: meta?.photoUpdatedAt || {},
+          photoDates: meta?.photoDates || {},
+          plannedDates: meta?.plannedDates || [],
           updatedAtMs: Date.now(),
         }),
         signal: controller.signal,

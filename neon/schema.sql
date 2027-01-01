@@ -91,6 +91,9 @@ CREATE TABLE IF NOT EXISTS sppg_profiles (
   periode_dates jsonb NOT NULL DEFAULT '[]'::jsonb,
   kop_line1 text NOT NULL DEFAULT 'BADAN GIZI NASIONAL',
   kop_line2 text NOT NULL DEFAULT 'SATUAN PELAYANAN PEMENUHAN GIZI',
+  kop_left_logo text NOT NULL DEFAULT '',
+  kop_right_logo text NOT NULL DEFAULT '',
+  ttd_images jsonb NOT NULL DEFAULT '{}'::jsonb,
   paper_size text NOT NULL DEFAULT 'A4' CHECK (paper_size IN ('A4', 'F4')),
   onboarding_completed boolean NOT NULL DEFAULT false,
   is_locked boolean NOT NULL DEFAULT false,
@@ -99,6 +102,35 @@ CREATE TABLE IF NOT EXISTS sppg_profiles (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sppg_profiles_user_id ON sppg_profiles (user_id);
+
+ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS kop_left_logo text NOT NULL DEFAULT '';
+ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS kop_right_logo text NOT NULL DEFAULT '';
+ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS ttd_images jsonb NOT NULL DEFAULT '{}'::jsonb;
+
+-- ============================================================================
+-- 1B. USER MEDIA ASSETS (Logo KOP, TTD Digital, Foto Dokumentasi IKSS)
+--     Terisolasi per user_id, terkait profil SPPG & tanggal input (YYYY-MM-DD)
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS user_media_assets (
+  id text PRIMARY KEY,
+  user_id text NOT NULL,
+  sppg_profile_id text,
+  panel text NOT NULL CHECK (panel IN ('sppg', 'ikss')),
+  asset_key text NOT NULL,
+  asset_type text NOT NULL CHECK (asset_type IN ('logo_left', 'logo_right', 'ttd_signature', 'ikss_photo')),
+  group_key text NOT NULL DEFAULT '',
+  hari_ke integer,
+  tanggal date,
+  image_data text NOT NULL,
+  mime_type text NOT NULL DEFAULT 'image/jpeg',
+  byte_size integer NOT NULL DEFAULT 0,
+  caption text NOT NULL DEFAULT '',
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (user_id, panel, asset_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_media_assets_user_panel_date
+  ON user_media_assets (user_id, panel, tanggal, hari_ke);
 
 -- ============================================================================
 -- 2. RUJUKAN JUKNIS BGN NO. 401.1/2025 (12 Kelompok Baku)
@@ -397,6 +429,7 @@ DECLARE
     'menu_ikss',
     'form_sop',
     'arsip_dokumen',
+    'user_media_assets',
     'comments'
   ];
   sppg_child_tables text[] := ARRAY[
@@ -405,7 +438,8 @@ DECLARE
     'nilai_gizi_food_cost',
     'po_bahan',
     'menu_ikss',
-    'form_sop'
+    'form_sop',
+    'user_media_assets'
   ];
 BEGIN
   FOREACH tbl IN ARRAY user_tables LOOP

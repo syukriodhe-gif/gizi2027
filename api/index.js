@@ -1010,6 +1010,7 @@ var USER_DATA_TABLES = [
   "menu_ikss",
   "form_sop",
   "arsip_dokumen",
+  "user_media_assets",
   "comments"
 ];
 var ALL_SCHEMA_TABLES = [
@@ -1402,13 +1403,37 @@ var SCHEMA_STATEMENTS = [
     periode_dates jsonb NOT NULL DEFAULT '[]'::jsonb,
     kop_line1 text NOT NULL DEFAULT 'BADAN GIZI NASIONAL',
     kop_line2 text NOT NULL DEFAULT 'SATUAN PELAYANAN PEMENUHAN GIZI',
+    kop_left_logo text NOT NULL DEFAULT '',
+    kop_right_logo text NOT NULL DEFAULT '',
+    ttd_images jsonb NOT NULL DEFAULT '{}'::jsonb,
     paper_size text NOT NULL DEFAULT 'A4' CHECK (paper_size IN ('A4','F4')),
     onboarding_completed boolean NOT NULL DEFAULT false,
     is_locked boolean NOT NULL DEFAULT false,
     created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
+  `ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS kop_left_logo text NOT NULL DEFAULT ''`,
+  `ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS kop_right_logo text NOT NULL DEFAULT ''`,
+  `ALTER TABLE sppg_profiles ADD COLUMN IF NOT EXISTS ttd_images jsonb NOT NULL DEFAULT '{}'::jsonb`,
   `CREATE INDEX IF NOT EXISTS idx_sppg_profiles_user_id ON sppg_profiles (user_id)`,
+  `CREATE TABLE IF NOT EXISTS user_media_assets (
+    id text PRIMARY KEY,
+    user_id text NOT NULL,
+    sppg_profile_id text,
+    panel text NOT NULL CHECK (panel IN ('sppg','ikss')),
+    asset_key text NOT NULL,
+    asset_type text NOT NULL CHECK (asset_type IN ('logo_left','logo_right','ttd_signature','ikss_photo')),
+    group_key text NOT NULL DEFAULT '',
+    hari_ke integer,
+    tanggal date,
+    image_data text NOT NULL,
+    mime_type text NOT NULL DEFAULT 'image/jpeg',
+    byte_size integer NOT NULL DEFAULT 0,
+    caption text NOT NULL DEFAULT '',
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    UNIQUE (user_id, panel, asset_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_media_assets_user_panel_date ON user_media_assets (user_id, panel, tanggal, hari_ke)`,
   `CREATE TABLE IF NOT EXISTS rujukan_juknis_2025 (
     no integer PRIMARY KEY,
     kode_sasaran text NOT NULL UNIQUE,
@@ -1623,11 +1648,11 @@ var SCHEMA_STATEMENTS = [
     user_tables text[] := ARRAY[
       'workspace_partitions', 'sppg_profiles', 'penerima_manfaat', 'master_menu',
       'sandbox_gizi', 'nilai_gizi_food_cost', 'po_bahan', 'menu_ikss',
-      'form_sop', 'arsip_dokumen', 'comments'
+      'form_sop', 'arsip_dokumen', 'user_media_assets', 'comments'
     ];
     sppg_child_tables text[] := ARRAY[
       'penerima_manfaat', 'master_menu', 'nilai_gizi_food_cost',
-      'po_bahan', 'menu_ikss', 'form_sop'
+      'po_bahan', 'menu_ikss', 'form_sop', 'user_media_assets'
     ];
   BEGIN
     FOREACH tbl IN ARRAY user_tables LOOP
@@ -1727,7 +1752,7 @@ async function ensureNeonSchemaReady() {
       const existing = new Set(rows.map((r) => String(r.table_name)));
       const allPresent = ALL_SCHEMA_TABLES.every((t) => existing.has(t));
       if (allPresent) {
-        const [fkCheck, colCheck] = await Promise.all([
+        const [fkCheck, colCheck, mediaColCheck] = await Promise.all([
           withNeonRetry(
             () => sql.query(
               `SELECT conname FROM pg_constraint WHERE conname = 'fk_comments_user'`
@@ -1737,9 +1762,14 @@ async function ensureNeonSchemaReady() {
             () => sql.query(
               `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'users' AND column_name = 'approval_status'`
             )
+          ),
+          withNeonRetry(
+            () => sql.query(
+              `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'sppg_profiles' AND column_name = 'ttd_images'`
+            )
           )
         ]);
-        if (fkCheck.length > 0 && colCheck.length > 0) {
+        if (fkCheck.length > 0 && colCheck.length > 0 && mediaColCheck.length > 0) {
           schemaReadyForUrl = url;
           return true;
         }
@@ -1875,6 +1905,77 @@ async function ensureNeonUser(params) {
   );
   ensuredNeonUsersCache.set(params.userId, fingerprint);
 }
+var TTD_IMAGE_FIELDS = [
+  "ttdImageKepala",
+  "ttdImageAhliGizi",
+  "ttdImageAkuntan",
+  "ttdImageYayasan",
+  "ttdImageChef",
+  "ttdImageAsistenLapangan"
+];
+var SAFE_IMAGE_DATA_URL_RE = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+var SAFE_IMAGE_HTTPS_RE = /^https:\/\/[^\s"'<>]+$/i;
+var MAX_MEDIA_DATA_CHARS = 15e5;
+function sanitizeImageAssetPayload(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_MEDIA_DATA_CHARS) return "";
+  if (SAFE_IMAGE_DATA_URL_RE.test(trimmed)) return trimmed.replace(/\s+/g, "");
+  if (SAFE_IMAGE_HTTPS_RE.test(trimmed)) return trimmed;
+  return "";
+}
+function detectImageMimeType(raw) {
+  const m = raw.match(/^data:(image\/[a-z0-9.+-]+);base64,/i);
+  if (m && m[1]) return m[1].toLowerCase() === "image/jpg" ? "image/jpeg" : m[1].toLowerCase();
+  if (/\.png(\?|$)/i.test(raw)) return "image/png";
+  if (/\.webp(\?|$)/i.test(raw)) return "image/webp";
+  return "image/jpeg";
+}
+function parseIkssPhotoKeyMeta(rawKey, plannedDates, explicitDateMap) {
+  const k = String(rawKey || "").trim();
+  let groupKey = k;
+  let hariKe = null;
+  let tanggal = null;
+  const explicitDate = explicitDateMap?.[k];
+  if (explicitDate && ISO_DATE_PATTERN.test(explicitDate.trim())) {
+    tanggal = explicitDate.trim();
+  }
+  const dateMarkerIdx = k.indexOf("__date_");
+  if (dateMarkerIdx >= 0) {
+    groupKey = k.slice(0, dateMarkerIdx) || "sd_besar";
+    const dateMatch = k.slice(dateMarkerIdx + 7).match(/^(\d{4}-\d{2}-\d{2})/);
+    if (dateMatch && ISO_DATE_PATTERN.test(dateMatch[1])) {
+      tanggal = tanggal || dateMatch[1];
+    }
+  } else {
+    const dayMarkerIdx = k.indexOf("__day_");
+    if (dayMarkerIdx >= 0) {
+      groupKey = k.slice(0, dayMarkerIdx) || "sd_besar";
+      const dayMatch = k.slice(dayMarkerIdx + 6).match(/^(\d+)/);
+      if (dayMatch) {
+        hariKe = Math.max(1, toSafeInt(dayMatch[1], 1, 1, 366));
+        if (!tanggal && Array.isArray(plannedDates) && plannedDates[hariKe - 1]) {
+          tanggal = toIsoDateOrNull(plannedDates[hariKe - 1]);
+        }
+      }
+    }
+  }
+  if (!tanggal) {
+    const anyIso = k.match(/(\d{4}-\d{2}-\d{2})/);
+    if (anyIso && ISO_DATE_PATTERN.test(anyIso[1])) {
+      tanggal = anyIso[1];
+    }
+  }
+  if (!hariKe && tanggal && Array.isArray(plannedDates)) {
+    const foundIdx = plannedDates.findIndex((d) => String(d || "").trim() === tanggal);
+    if (foundIdx >= 0) hariKe = foundIdx + 1;
+  }
+  return {
+    groupKey: clampStr(groupKey || "sd_besar", 100, "sd_besar"),
+    hariKe,
+    tanggal
+  };
+}
 async function projectPartitionsToRelationalTables(sql, userId, partitions, fallbackNamaSppg) {
   let projectedRows = 0;
   const cachedSppg = userSppgProfileCache.get(userId);
@@ -1898,6 +1999,9 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
     } catch {
     }
   }
+  const mediaUpsertRows = [];
+  const mediaDeleteKeys = [];
+  let activePlannedDates = [];
   for (const part of partitions) {
     if (part.panel !== "sppg" || part.partitionId !== "panel_sppg") continue;
     const obj = safeParseObject(part.data);
@@ -1907,9 +2011,39 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
     const rowId = makeSafeId("sppg", [userId]);
     const idSppg = clampStr(profile.idSPPG || "", 120);
     const paperSize = obj.paperSize === "F4" ? "F4" : "A4";
-    const periodeDatesJson = JSON.stringify(
-      Array.isArray(profile.periodeDates) ? profile.periodeDates.slice(0, 62) : []
-    );
+    const rawDates = Array.isArray(profile.periodeDates) ? profile.periodeDates.slice(0, 62) : [];
+    activePlannedDates = rawDates.map((d) => toIsoDateOrNull(d) || "").filter(Boolean);
+    const sppgDateRef = activePlannedDates[0] || null;
+    const periodeDatesJson = JSON.stringify(rawDates);
+    const ttdCfg = profile.ttdConfig && typeof profile.ttdConfig === "object" ? profile.ttdConfig : {};
+    const ttdImagesObj = {};
+    for (const field of TTD_IMAGE_FIELDS) {
+      const cleanedImg = sanitizeImageAssetPayload(ttdCfg[field]);
+      if (cleanedImg) {
+        ttdImagesObj[field] = cleanedImg;
+        mediaUpsertRows.push({
+          key: `${userId}:sppg:${field}`,
+          values: [
+            makeSafeId("med", [userId, "sppg", field]),
+            userId,
+            rowId,
+            "sppg",
+            field,
+            "ttd_signature",
+            "profil_sppg",
+            null,
+            sppgDateRef,
+            cleanedImg,
+            detectImageMimeType(cleanedImg),
+            Buffer.byteLength(cleanedImg, "utf8"),
+            `TTD ${field.replace(/^ttdImage/, "")}`
+          ]
+        });
+      } else if (field in ttdCfg) {
+        mediaDeleteKeys.push({ panel: "sppg", assetKey: field });
+      }
+    }
+    const ttdImagesJson = JSON.stringify(ttdImagesObj);
     try {
       await withNeonRetry(
         () => sql.query(
@@ -1917,12 +2051,12 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
             id, user_id, id_sppg, nama_lembaga, alamat, kab_kota, provinsi, no_hp_sppi,
             nama_kepala, nama_ahli_gizi, nama_yayasan, ketua_yayasan, nama_akuntan,
             nama_chef, nama_asisten_lapangan, tahun_anggaran, awal_periode_berikutnya,
-            periode_dates, kop_line1, kop_line2, paper_size, onboarding_completed, is_locked, updated_at
+            periode_dates, kop_line1, kop_line2, ttd_images, paper_size, onboarding_completed, is_locked, updated_at
           ) VALUES (
             $1, $2, $3, $4, $5, $6, $7, $8,
             $9, $10, $11, $12, $13,
             $14, $15, $16, $17,
-            $18::jsonb, $19, $20, $21, $22, $23, now()
+            $18::jsonb, $19, $20, $21::jsonb, $22, $23, $24, now()
           )
           ON CONFLICT (id) DO UPDATE SET
             id_sppg = EXCLUDED.id_sppg,
@@ -1943,6 +2077,7 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
             periode_dates = EXCLUDED.periode_dates,
             kop_line1 = EXCLUDED.kop_line1,
             kop_line2 = EXCLUDED.kop_line2,
+            ttd_images = EXCLUDED.ttd_images,
             paper_size = EXCLUDED.paper_size,
             onboarding_completed = EXCLUDED.onboarding_completed,
             is_locked = EXCLUDED.is_locked,
@@ -1968,6 +2103,7 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
             periodeDatesJson,
             clampStr(obj.kopLine1, 200, "BADAN GIZI NASIONAL"),
             clampStr(obj.kopLine2, 200, "SATUAN PELAYANAN PEMENUHAN GIZI"),
+            ttdImagesJson,
             paperSize,
             Boolean(profile.onboardingCompleted),
             Boolean(profile.isLocked)
@@ -1983,6 +2119,96 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
     } catch (err) {
       console.warn(
         "[Neon] Project sppg_profiles warning:",
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+  for (const part of partitions) {
+    if (part.panel !== "sppg" || part.partitionId !== "panel_sppg_logos") continue;
+    const obj = safeParseObject(part.data);
+    if (!obj) continue;
+    const hasLeft = "kopLeftLogo" in obj;
+    const hasRight = "kopRightLogo" in obj;
+    const leftLogo = hasLeft ? sanitizeImageAssetPayload(obj.kopLeftLogo) : "";
+    const rightLogo = hasRight ? sanitizeImageAssetPayload(obj.kopRightLogo) : "";
+    const rowId = sppgProfileId || makeSafeId("sppg", [userId]);
+    const sppgDateRef = activePlannedDates[0] || null;
+    if (hasLeft) {
+      if (leftLogo) {
+        mediaUpsertRows.push({
+          key: `${userId}:sppg:kopLeftLogo`,
+          values: [
+            makeSafeId("med", [userId, "sppg", "kopLeftLogo"]),
+            userId,
+            sppgProfileId,
+            "sppg",
+            "kopLeftLogo",
+            "logo_left",
+            "profil_sppg",
+            null,
+            sppgDateRef,
+            leftLogo,
+            detectImageMimeType(leftLogo),
+            Buffer.byteLength(leftLogo, "utf8"),
+            "Logo Kiri KOP Surat SPPG"
+          ]
+        });
+      } else {
+        mediaDeleteKeys.push({ panel: "sppg", assetKey: "kopLeftLogo" });
+      }
+    }
+    if (hasRight) {
+      if (rightLogo) {
+        mediaUpsertRows.push({
+          key: `${userId}:sppg:kopRightLogo`,
+          values: [
+            makeSafeId("med", [userId, "sppg", "kopRightLogo"]),
+            userId,
+            sppgProfileId,
+            "sppg",
+            "kopRightLogo",
+            "logo_right",
+            "profil_sppg",
+            null,
+            sppgDateRef,
+            rightLogo,
+            detectImageMimeType(rightLogo),
+            Buffer.byteLength(rightLogo, "utf8"),
+            "Logo Kanan KOP Surat SPPG"
+          ]
+        });
+      } else {
+        mediaDeleteKeys.push({ panel: "sppg", assetKey: "kopRightLogo" });
+      }
+    }
+    try {
+      await withNeonRetry(
+        () => sql.query(
+          `INSERT INTO sppg_profiles (id, user_id, nama_lembaga, kop_left_logo, kop_right_logo, updated_at)
+           VALUES ($1, $2, $3, $4, $5, now())
+           ON CONFLICT (id) DO UPDATE SET
+             kop_left_logo = CASE WHEN $6 THEN EXCLUDED.kop_left_logo ELSE sppg_profiles.kop_left_logo END,
+             kop_right_logo = CASE WHEN $7 THEN EXCLUDED.kop_right_logo ELSE sppg_profiles.kop_right_logo END,
+             updated_at = now()`,
+          [
+            rowId,
+            userId,
+            clampStr(fallbackNamaSppg || "SPPG", 240, "SPPG") || "SPPG",
+            leftLogo,
+            rightLogo,
+            hasLeft,
+            hasRight
+          ]
+        )
+      );
+      if (!sppgProfileId) {
+        sppgProfileId = rowId;
+        if (url) userSppgProfileCache.set(userId, { id: rowId, idSppg: idSppgGlobal });
+      }
+      projectedRows += 1;
+    } catch (err) {
+      console.warn(
+        "[Neon] Project sppg_profiles logos warning:",
         err instanceof Error ? err.message : String(err)
       );
     }
@@ -2261,28 +2487,56 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
         }
       }
     }
-    if (part.panel === "ikss" && part.kind === "panel_date") {
-      const overrides = obj.dayOverrides || {};
-      const posts = obj.dailyPosts || {};
-      const keys = Array.from(/* @__PURE__ */ new Set([...Object.keys(overrides), ...Object.keys(posts)]));
-      const tanggalDefault = toIsoDateOrNull(part.dateKey);
+    if (part.panel === "ikss" && (part.kind === "panel_date" || part.partitionId === "panel_ikss_base")) {
+      const overrides = (part.kind === "panel_date" ? obj.dayOverrides : obj.unmappedDayOverrides) || {};
+      const posts = (part.kind === "panel_date" ? obj.dailyPosts : obj.unmappedDailyPosts) || {};
+      const photos = (part.kind === "panel_date" ? obj.photos : obj.unmappedPhotos) || {};
+      const keys = Array.from(
+        /* @__PURE__ */ new Set([...Object.keys(overrides), ...Object.keys(posts), ...Object.keys(photos)])
+      );
+      const tanggalDefault = part.kind === "panel_date" ? toIsoDateOrNull(part.dateKey) : null;
       for (const k of keys) {
         if (queuedCount >= MAX_RELATIONAL_ROWS_PER_SYNC) break;
         const ov = overrides[k] || {};
         const po = posts[k] || {};
-        const [groupKeyRaw, dayPart] = k.split("__day_");
-        const hariKe = Math.max(1, toSafeInt(dayPart, 1, 1, 366));
+        const parsedKey = parseIkssPhotoKeyMeta(k, activePlannedDates);
+        const hariKe = Math.max(1, toSafeInt(parsedKey.hariKe ?? ov.hariKe, 1, 1, 366));
+        const tanggal = toIsoDateOrNull(ov.tanggal) || tanggalDefault || parsedKey.tanggal;
+        const cleanedPhoto = sanitizeImageAssetPayload(photos[k] ?? po.photoUrl ?? ov.photoUrl);
+        const caption = clampStr(po.caption || po.customMenuName || ov.namaMenu, 500);
         const id = makeSafeId("ikss", [userId, k]);
         const postedAt = po.postedAt && !Number.isNaN(Date.parse(po.postedAt)) ? po.postedAt : null;
+        if (cleanedPhoto) {
+          mediaUpsertRows.push({
+            key: `${userId}:ikss:${k}`,
+            values: [
+              makeSafeId("med", [userId, "ikss", k]),
+              userId,
+              sppgProfileId,
+              "ikss",
+              clampStr(k, 160),
+              "ikss_photo",
+              parsedKey.groupKey,
+              hariKe,
+              tanggal,
+              cleanedPhoto,
+              detectImageMimeType(cleanedPhoto),
+              Buffer.byteLength(cleanedPhoto, "utf8"),
+              caption
+            ]
+          });
+        } else if (k in photos) {
+          mediaDeleteKeys.push({ panel: "ikss", assetKey: clampStr(k, 160) });
+        }
         ikssRows.push({
           key: id,
           values: [
             id,
             userId,
             sppgProfileId,
-            clampStr(groupKeyRaw || "sd_besar", 100, "sd_besar"),
+            parsedKey.groupKey,
             hariKe,
-            toIsoDateOrNull(ov.tanggal) || tanggalDefault,
+            tanggal,
             clampStr(po.customMenuName || ov.namaMenu, 260),
             toSafeInt(ov.jumlahManfaat),
             toSafeNum(ov.energi, 0, 0, 2e4),
@@ -2292,7 +2546,8 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
             toSafeNum(ov.serat, 0, 0, 1e3),
             Boolean(po.posted),
             postedAt,
-            clampStr(po.caption, 500)
+            caption,
+            cleanedPhoto
           ]
         });
         queuedCount += 1;
@@ -2653,7 +2908,8 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
           "serat_g",
           "posted",
           "posted_at",
-          "caption"
+          "caption",
+          "photo_url"
         ],
         conflictTarget: "id",
         updateColumns: [
@@ -2668,11 +2924,67 @@ async function projectPartitionsToRelationalTables(sql, userId, partitions, fall
           "serat_g",
           "posted",
           "posted_at",
-          "caption"
+          "caption",
+          "photo_url"
         ],
-        rows: ikssRows
+        rows: ikssRows,
+        maxRowsPerBatch: 15
       })
     });
+  }
+  if (mediaUpsertRows.length > 0) {
+    flushTasks.push({
+      label: "user_media_assets",
+      run: () => batchUpsertRows(sql, {
+        table: "user_media_assets",
+        columns: [
+          "id",
+          "user_id",
+          "sppg_profile_id",
+          "panel",
+          "asset_key",
+          "asset_type",
+          "group_key",
+          "hari_ke",
+          "tanggal",
+          "image_data",
+          "mime_type",
+          "byte_size",
+          "caption"
+        ],
+        conflictTarget: "user_id, panel, asset_key",
+        updateColumns: [
+          "sppg_profile_id",
+          "asset_type",
+          "group_key",
+          "hari_ke",
+          "tanggal",
+          "image_data",
+          "mime_type",
+          "byte_size",
+          "caption"
+        ],
+        rows: mediaUpsertRows,
+        maxRowsPerBatch: 10,
+        maxBytesPerBatch: 15e5
+      })
+    });
+  }
+  if (mediaDeleteKeys.length > 0) {
+    for (const delItem of mediaDeleteKeys) {
+      flushTasks.push({
+        label: `del_media_${delItem.panel}`,
+        run: async () => {
+          await withNeonRetry(
+            () => sql.query(
+              `DELETE FROM user_media_assets WHERE user_id = $1 AND panel = $2 AND asset_key = $3`,
+              [userId, delItem.panel, delItem.assetKey]
+            )
+          );
+          return 0;
+        }
+      });
+    }
   }
   if (sopRows.length > 0) {
     flushTasks.push({
@@ -3330,6 +3642,225 @@ async function updateNeonUserAccess(params) {
       configured: true,
       error: "Gagal memperbarui status akses pengguna di Neon Console."
     };
+  }
+}
+async function syncUserIkssMediaToNeon(params) {
+  if (!isNeonConfigured()) {
+    return {
+      ok: false,
+      savedCount: 0,
+      deletedCount: 0,
+      error: "DATABASE_URL belum diatur di server."
+    };
+  }
+  const userId = String(params.userId || "").trim();
+  if (!SAFE_ID_PATTERN.test(userId)) {
+    return { ok: false, savedCount: 0, deletedCount: 0, error: "Identitas pengguna tidak valid." };
+  }
+  return enqueueUserNeonTask(userId, async () => {
+    try {
+      const ready = await ensureNeonSchemaReady();
+      if (!ready) {
+        return { ok: false, savedCount: 0, deletedCount: 0, error: "Skema Neon belum siap." };
+      }
+      const sql = getSqlClient();
+      await ensureNeonUser({
+        userId,
+        email: params.email,
+        displayName: params.displayName,
+        role: params.role
+      });
+      let sppgProfileId = userSppgProfileCache.get(userId)?.id || null;
+      if (!sppgProfileId) {
+        try {
+          const sppgRows = await sql.query(
+            `SELECT id FROM sppg_profiles WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+            [userId]
+          );
+          if (sppgRows[0]?.id) {
+            sppgProfileId = sppgRows[0].id;
+            userSppgProfileCache.set(userId, { id: sppgProfileId, idSppg: "" });
+          }
+        } catch {
+        }
+      }
+      const plannedDates = Array.isArray(params.plannedDates) ? params.plannedDates.map((d) => toIsoDateOrNull(d) || "").filter(Boolean) : [];
+      const tombstones = params.tombstones || {};
+      const photoUpdatedAt = params.photoUpdatedAt || {};
+      const mediaRows = [];
+      const ikssPhotoRows = [];
+      for (const [rawKey, rawVal] of Object.entries(params.photos || {})) {
+        const assetKey = clampStr(rawKey, 160).trim();
+        if (!assetKey || !/^[a-zA-Z0-9_.:-]{1,160}$/.test(assetKey)) continue;
+        const cleanedImg = sanitizeImageAssetPayload(rawVal);
+        if (!cleanedImg) continue;
+        const delTs = Number(tombstones[assetKey]) || 0;
+        const updTs = Number(photoUpdatedAt[assetKey]) || 0;
+        if (delTs > updTs) continue;
+        const meta = parseIkssPhotoKeyMeta(assetKey, plannedDates, params.photoDates);
+        const hariKe = meta.hariKe ?? 1;
+        mediaRows.push({
+          key: `${userId}:ikss:${assetKey}`,
+          values: [
+            makeSafeId("med", [userId, "ikss", assetKey]),
+            userId,
+            sppgProfileId,
+            "ikss",
+            assetKey,
+            "ikss_photo",
+            meta.groupKey,
+            hariKe,
+            meta.tanggal,
+            cleanedImg,
+            detectImageMimeType(cleanedImg),
+            Buffer.byteLength(cleanedImg, "utf8"),
+            `Foto IKSS ${meta.tanggal || `Hari ${hariKe}`}`
+          ]
+        });
+        const ikssId = makeSafeId("ikss", [userId, assetKey]);
+        ikssPhotoRows.push({
+          key: ikssId,
+          values: [
+            ikssId,
+            userId,
+            sppgProfileId,
+            meta.groupKey,
+            hariKe,
+            meta.tanggal,
+            cleanedImg
+          ]
+        });
+      }
+      let savedCount = 0;
+      if (mediaRows.length > 0) {
+        savedCount = await batchUpsertRows(sql, {
+          table: "user_media_assets",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "panel",
+            "asset_key",
+            "asset_type",
+            "group_key",
+            "hari_ke",
+            "tanggal",
+            "image_data",
+            "mime_type",
+            "byte_size",
+            "caption"
+          ],
+          conflictTarget: "user_id, panel, asset_key",
+          updateColumns: [
+            "sppg_profile_id",
+            "asset_type",
+            "group_key",
+            "hari_ke",
+            "tanggal",
+            "image_data",
+            "mime_type",
+            "byte_size",
+            "caption"
+          ],
+          rows: mediaRows,
+          maxRowsPerBatch: 10,
+          maxBytesPerBatch: 15e5
+        });
+      }
+      if (ikssPhotoRows.length > 0) {
+        await batchUpsertRows(sql, {
+          table: "menu_ikss",
+          columns: [
+            "id",
+            "user_id",
+            "sppg_profile_id",
+            "group_key",
+            "hari_ke",
+            "tanggal",
+            "photo_url"
+          ],
+          conflictTarget: "id",
+          updateColumns: [
+            "sppg_profile_id",
+            "group_key",
+            "hari_ke",
+            "tanggal",
+            "photo_url"
+          ],
+          rows: ikssPhotoRows,
+          maxRowsPerBatch: 15,
+          maxBytesPerBatch: 15e5
+        });
+      }
+      let deletedCount = 0;
+      for (const [rawKey, rawDelTs] of Object.entries(tombstones)) {
+        const assetKey = clampStr(rawKey, 160).trim();
+        const delTs = Number(rawDelTs) || 0;
+        const updTs = Number(photoUpdatedAt[assetKey]) || 0;
+        if (!assetKey || delTs <= updTs) continue;
+        await withNeonRetry(
+          () => sql.query(
+            `DELETE FROM user_media_assets WHERE user_id = $1 AND panel = 'ikss' AND asset_key = $2`,
+            [userId, assetKey]
+          )
+        );
+        const ikssId = makeSafeId("ikss", [userId, assetKey]);
+        await withNeonRetry(
+          () => sql.query(
+            `UPDATE menu_ikss SET photo_url = '', updated_at = now() WHERE id = $1 AND user_id = $2`,
+            [ikssId, userId]
+          )
+        );
+        deletedCount += 1;
+      }
+      return { ok: true, savedCount, deletedCount };
+    } catch (err) {
+      console.error(
+        "[Neon] Sync IKSS media failed:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return {
+        ok: false,
+        savedCount: 0,
+        deletedCount: 0,
+        error: "Gagal menyimpan foto IKSS ke Neon PostgreSQL."
+      };
+    }
+  });
+}
+async function loadUserIkssMediaFromNeon(userId) {
+  if (!isNeonConfigured() || !SAFE_ID_PATTERN.test(userId)) {
+    return { ok: false, photos: {}, photoUpdatedAt: {} };
+  }
+  try {
+    const ready = await ensureNeonSchemaReady();
+    if (!ready) return { ok: false, photos: {}, photoUpdatedAt: {} };
+    const sql = getSqlClient();
+    const rows = await withNeonRetry(
+      () => sql.query(
+        `SELECT asset_key, image_data, updated_at
+         FROM user_media_assets
+         WHERE user_id = $1 AND panel = 'ikss'
+         ORDER BY updated_at ASC`,
+        [userId]
+      )
+    );
+    const photos = {};
+    const photoUpdatedAt = {};
+    for (const r of rows) {
+      const cleaned = sanitizeImageAssetPayload(r.image_data);
+      if (!r.asset_key || !cleaned) continue;
+      photos[r.asset_key] = cleaned;
+      const ms = Date.parse(String(r.updated_at || ""));
+      photoUpdatedAt[r.asset_key] = Number.isFinite(ms) ? ms : Date.now();
+    }
+    return { ok: true, photos, photoUpdatedAt };
+  } catch (err) {
+    console.warn(
+      "[Neon] Load IKSS media warning:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return { ok: false, photos: {}, photoUpdatedAt: {} };
   }
 }
 
@@ -6779,7 +7310,7 @@ data: ${JSON.stringify(initialSnapshot)}
   const MEDIA_BACKUP_BASE_DIR = path.resolve("/tmp", "sispermbg_media_backups_v1");
   const MEDIA_DATA_URL_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=]+$/i;
   const MEDIA_MAX_PHOTOS_PER_USER = 160;
-  const MEDIA_MAX_SINGLE_PHOTO_CHARS = 24e4;
+  const MEDIA_MAX_SINGLE_PHOTO_CHARS = 15e5;
   const MEDIA_KEY_REGEX = /^[a-zA-Z0-9_.:-]{1,140}$/;
   const mediaBackupCache = /* @__PURE__ */ new Map();
   const resolveMediaBackupFilePath = (uid) => {
@@ -6908,10 +7439,41 @@ data: ${JSON.stringify(initialSnapshot)}
         return;
       }
       res.setHeader("Cache-Control", "no-store");
-      const rec = readUserMediaRecord(requestedUid);
+      const rec = readUserMediaRecord(requestedUid) || {
+        photos: {},
+        tombstones: {},
+        photoUpdatedAt: {},
+        updatedAtMs: 0
+      };
+      let neonOk = false;
+      if (isNeonConfigured()) {
+        const neonMedia = await loadUserIkssMediaFromNeon(requestedUid);
+        if (neonMedia.ok) {
+          neonOk = true;
+          const mergedPhotos = { ...rec.photos };
+          const mergedPhotoUpdatedAt = { ...rec.photoUpdatedAt };
+          const tombstones = rec.tombstones || {};
+          for (const [k, dataUrl] of Object.entries(neonMedia.photos)) {
+            if (!MEDIA_KEY_REGEX.test(k)) continue;
+            const neonTs = Number(neonMedia.photoUpdatedAt[k]) || 0;
+            const localTs = Number(mergedPhotoUpdatedAt[k]) || 0;
+            const delTs = Number(tombstones[k]) || 0;
+            if (delTs > neonTs) continue;
+            if (!mergedPhotos[k] || neonTs >= localTs) {
+              mergedPhotos[k] = dataUrl;
+              mergedPhotoUpdatedAt[k] = Math.max(neonTs, localTs);
+            }
+          }
+          rec.photos = mergedPhotos;
+          rec.photoUpdatedAt = mergedPhotoUpdatedAt;
+          rec.updatedAtMs = Math.max(rec.updatedAtMs || 0, ...Object.values(mergedPhotoUpdatedAt), 0);
+          mediaBackupCache.set(requestedUid, rec);
+        }
+      }
       res.json({
         ok: true,
-        media: rec || { photos: {}, tombstones: {}, photoUpdatedAt: {}, updatedAtMs: 0 }
+        neonOk,
+        media: rec
       });
     } catch (err) {
       console.error("[MediaBackup GET Error]:", err);
@@ -6994,11 +7556,51 @@ data: ${JSON.stringify(initialSnapshot)}
           console.warn("[MediaBackup] Notice writing media backup file:", err);
         }
       }
+      const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+      const plannedDates = Array.isArray(body.plannedDates) ? body.plannedDates.slice(0, 62).map((d) => String(d || "").trim().slice(0, 10)).filter((d) => ISO_DATE_RE.test(d)) : [];
+      const photoDates = {};
+      if (body.photoDates && typeof body.photoDates === "object" && !Array.isArray(body.photoDates)) {
+        let count = 0;
+        for (const [k, v] of Object.entries(body.photoDates)) {
+          if (count >= 500) break;
+          const dateVal = String(v || "").trim().slice(0, 10);
+          if (MEDIA_KEY_REGEX.test(k) && ISO_DATE_RE.test(dateVal)) {
+            photoDates[k] = dateVal;
+            count += 1;
+          }
+        }
+      }
+      let neonOk = false;
+      let neonSavedCount = 0;
+      let neonDeletedCount = 0;
+      let neonError;
+      if (isNeonConfigured()) {
+        const neonRes = await syncUserIkssMediaToNeon({
+          userId: requestedUid,
+          email: requestedUid === verified.uid ? verified.email : void 0,
+          role: requestedUid === verified.uid && verified.isAdmin ? "ADMIN" : "USER",
+          photos: mergedPhotos,
+          tombstones: mergedTombstones,
+          photoUpdatedAt: mergedPhotoUpdatedAt,
+          photoDates,
+          plannedDates
+        });
+        neonOk = neonRes.ok;
+        neonSavedCount = neonRes.savedCount;
+        neonDeletedCount = neonRes.deletedCount;
+        if (!neonRes.ok && neonRes.error) {
+          neonError = neonRes.error;
+        }
+      }
       const supabaseMirrored = false;
       res.json({
         ok: true,
         savedCount: Object.keys(mergedPhotos).length,
         updatedAtMs: nextRecord.updatedAtMs,
+        neonOk,
+        neonSavedCount,
+        neonDeletedCount,
+        ...neonError ? { neonError } : {},
         supabaseMirrored
       });
     } catch (err) {

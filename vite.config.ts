@@ -72,7 +72,13 @@ export default defineConfig(() => {
     build: {
       copyPublicDir: false,
       reportCompressedSize: false,
+      target: ['es2020', 'safari14', 'chrome90'],
       chunkSizeWarningLimit: 1500,
+      modulePreload: {
+        resolveDependencies(_filename, deps) {
+          return deps.filter((dep) => !/vendor-(pdfjs|docx|xlsx)/.test(dep));
+        },
+      },
       rollupOptions: {
         output: {
           manualChunks(id) {

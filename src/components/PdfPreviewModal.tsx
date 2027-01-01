@@ -28,10 +28,19 @@ import {
 import { triggerPdfDownload } from "../lib/archivePdf";
 import type { ArchivePaperOrientation } from "../lib/googleDocs";
 
-GlobalWorkerOptions.workerSrc = new URL(
-  "pdfjs-dist/build/pdf.worker.min.mjs",
-  import.meta.url
-).toString();
+let pdfWorkerConfigured = false;
+function ensurePdfWorkerConfigured() {
+  if (pdfWorkerConfigured) return;
+  try {
+    GlobalWorkerOptions.workerSrc = new URL(
+      "pdfjs-dist/build/pdf.worker.min.mjs",
+      import.meta.url
+    ).toString();
+    pdfWorkerConfigured = true;
+  } catch (err) {
+    console.warn("[PdfPreviewModal] PDF worker setup warning:", err);
+  }
+}
 
 export interface PdfExportResult {
   blob: Blob;
@@ -159,6 +168,7 @@ export default function PdfPreviewModal({
       const bytes = new Uint8Array(await res.blob.arrayBuffer());
       if (renderRunIdRef.current !== runId) return;
 
+      ensurePdfWorkerConfigured();
       const loadingTask = getDocument({ data: bytes });
       activeLoadingTaskRef.current = loadingTask;
       const pdfDoc = await loadingTask.promise;

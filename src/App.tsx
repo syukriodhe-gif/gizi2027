@@ -56,27 +56,27 @@ import {
 } from "./utils/datePools";
 import { HandbookCoverState, normalizeLogoCrop } from "./lib/handbookCoverExport";
 
-// Components
-import SPPGProfileTab from "./components/SPPGProfileTab";
-import PenerimaManfaatTab from "./components/PenerimaManfaatTab";
-import MasterMenuTab from "./components/MasterMenuTab";
-import FoodCostTab from "./components/FoodCostTab";
-import CekGiziTab, { SandboxApplyToFoodCostPayload } from "./components/CekGiziTab";
-import DashboardOutputs from "./components/DashboardOutputs";
-import NotaPesananLogistikTab from "./components/NotaPesananLogistikTab";
-import RujukanJuknisTab from "./components/RujukanJuknisTab";
-import HandbookTab from "./components/HandbookTab";
-import ArsipTab from "./components/ArsipTab";
-import IkssMenuTab from "./components/IkssMenuTab";
-import FormSopTab from "./components/FormSopTab";
-import AdminPanel from "./components/AdminPanel";
-import DatabaseCommandPanel, {
-  DatabaseCommandPanelProps,
-} from "./components/DatabaseCommandPanel";
+// Lazy-loaded tab modules (keeps initial mobile bundle fast & responsive)
+import type { SandboxApplyToFoodCostPayload } from "./components/CekGiziTab";
+import type { DatabaseCommandPanelProps } from "./components/DatabaseCommandPanel";
 import GlobalScheduleControlBar, {
   GlobalScheduleTriggerButton,
 } from "./components/GlobalScheduleControlBar";
 import ActiveAccountBadge from "./components/ActiveAccountBadge";
+
+const SPPGProfileTab = React.lazy(() => import("./components/SPPGProfileTab"));
+const PenerimaManfaatTab = React.lazy(() => import("./components/PenerimaManfaatTab"));
+const MasterMenuTab = React.lazy(() => import("./components/MasterMenuTab"));
+const FoodCostTab = React.lazy(() => import("./components/FoodCostTab"));
+const CekGiziTab = React.lazy(() => import("./components/CekGiziTab"));
+const DashboardOutputs = React.lazy(() => import("./components/DashboardOutputs"));
+const NotaPesananLogistikTab = React.lazy(() => import("./components/NotaPesananLogistikTab"));
+const RujukanJuknisTab = React.lazy(() => import("./components/RujukanJuknisTab"));
+const HandbookTab = React.lazy(() => import("./components/HandbookTab"));
+const ArsipTab = React.lazy(() => import("./components/ArsipTab"));
+const IkssMenuTab = React.lazy(() => import("./components/IkssMenuTab"));
+const FormSopTab = React.lazy(() => import("./components/FormSopTab"));
+const AdminPanel = React.lazy(() => import("./components/AdminPanel"));
 
 // Icons & Animation
 import {
@@ -137,7 +137,6 @@ import {
 } from "lucide-react";
 import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./components/SaveLockStatusBar";
 import { NOTIF_MESSAGES, type NoticeTone } from "./lib/notifications";
-import * as XLSX from "xlsx";
 import {
   useAuth,
   isMainAdminEmail,
@@ -5941,7 +5940,8 @@ export default function App() {
     });
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
+    const XLSX = await import("xlsx");
     // Official TKPI 2020 spreadsheet column format
     const headers = [
       "NO",
@@ -7654,8 +7654,9 @@ export default function App() {
     };
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
+        const XLSX = await import("xlsx");
         const bstr = evt.target?.result;
         const wb = XLSX.read(bstr, { type: "binary" });
         const wsname = wb.SheetNames[0];
@@ -9379,6 +9380,16 @@ export default function App() {
               </div>
             )}
 
+            <React.Suspense
+              fallback={
+                <div className="bg-white border border-slate-200 rounded-2xl p-8 sm:p-12 flex flex-col items-center justify-center gap-3 text-center shadow-xs">
+                  <Loader2 className="w-6 h-6 text-indigo-600 animate-spin" />
+                  <p className="text-xs font-semibold text-slate-600">
+                    Memuat panel...
+                  </p>
+                </div>
+              }
+            >
             {activeTab === "dashboard" && (
               <div className="space-y-6">
                 <DashboardOutputs
@@ -11047,6 +11058,7 @@ export default function App() {
                 onSyncAllToNeon={handleSyncAllToNeon}
               />
             )}
+            </React.Suspense>
           </>
       </main>
 

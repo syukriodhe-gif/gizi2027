@@ -1,0 +1,1640 @@
+1. Pohon Struktur Folder Lengkap
+Text
+sispermbg-next/
+├── .env.example
+├── .env.local                          # Lokal (jangan di-commit ke Git)
+├── drizzle.config.ts
+├── next.config.ts
+├── package.json
+├── postcss.config.mjs
+├── tsconfig.json
+├── vercel.json
+├── drizzle/                            # Output migrasi SQL dari drizzle-kit generate
+│   ├── 0000_init.sql
+│   └── meta/
+│       └── _journal.json
+├── scripts/
+│   └── setup-db.ts                     # Setup DB sekali jalan (cek koneksi, migrate, seed aman)
+└── src/
+    ├── db/
+    │   ├── index.ts                    # Singleton koneksi Neon + Drizzle ORM
+    │   ├── seed.ts                     # Seed awal idempoten (ledger + onConflictDoNothing)
+    │   └── schema/
+    │       ├── index.ts                # Re-export semua schema & relasi
+    │       ├── core.ts                 # users, sppg_profiles, schema_seed_runs
+    │       ├── referensi.ts            # juknis_akg_standards, tkpi_items
+    │       ├── operasional.ts          # pm_daily_logs, pm_units, master_menus, menu_items,
+    │       │                           # menu_item_ingredients, menu_nutrition_summaries,
+    │       │                           # sandbox_simulations, sandbox_ingredients
+    │       ├── pengadaan.ts            # suppliers, food_cost_entries,
+    │       │                           # purchase_orders, purchase_order_items
+    │       └── arsip.ts                # ikss_reports, ikss_photos, sop_records,
+    │                                   # sop_organoleptik_items, archive_entries, archive_documents
+    ├── lib/
+    │   ├── auth.ts                     # Helper verifikasi sesi & peran (ADMIN / USER)
+    │   ├── nutrition.ts                # Rumus perhitungan gizi TKPI 2020 & validasi AKG
+    │   └── format.ts                   # Helper format Rupiah & tanggal Indonesia
+    ├── components/
+    │   ├── layout/
+    │   │   ├── AppShell.tsx
+    │   │   └── SidebarNav.tsx
+    │   └── ui/
+    │       ├── DataCard.tsx
+    │       └── DateFilterBar.tsx
+    └── app/
+        ├── globals.css
+        ├── layout.tsx
+        ├── page.tsx                    # Redirect ke /dashboard atau landing login
+        ├── api/
+        │   ├── health/
+        │   │   └── route.ts            # Verifikasi koneksi Neon & status tabel utama
+        │   ├── dashboard/
+        │   │   └── route.ts
+        │   ├── profil-sppg/
+        │   │   └── route.ts
+        │   ├── penerima-manfaat/
+        │   │   └── route.ts
+        │   ├── master-menu/
+        │   │   └── route.ts
+        │   ├── nilai-gizi/
+        │   │   └── route.ts
+        │   ├── sandbox-gizi/
+        │   │   └── route.ts
+        │   ├── po-bahan/
+        │   │   └── route.ts
+        │   ├── ikss/
+        │   │   └── route.ts
+        │   ├── form-sop/
+        │   │   └── route.ts
+        │   ├── rujukan-juknis/
+        │   │   └── route.ts
+        │   ├── tkpi-2020/
+        │   │   └── route.ts
+        │   └── arsip/
+        │       ├── route.ts            # List tanggal tersedia
+        │       └── [tanggal]/
+        │           └── route.ts        # Semua isian panel & dokumen untuk 1 tanggal
+        └── (app)/
+            ├── layout.tsx
+            ├── dashboard/
+            │   └── page.tsx            # 1. Dashboard
+            ├── profil-sppg/
+            │   └── page.tsx            # 2. Profil SPPG
+            ├── penerima-manfaat/
+            │   └── page.tsx            # 3. Update PM (Penerima Manfaat)
+            ├── master-menu/
+            │   └── page.tsx            # 4. Master Menu
+            ├── nilai-gizi/
+            │   └── page.tsx            # 5. Nilai Gizi & Master Menu
+            ├── sandbox-gizi/
+            │   └── page.tsx            # 6. Sandbox Gizi
+            ├── po-bahan/
+            │   └── page.tsx            # 7. PO Bahan Baku
+            ├── ikss/
+            │   └── page.tsx            # 8. IKSS
+            ├── form-sop/
+            │   └── page.tsx            # 9. Form SOP
+            ├── rujukan-juknis/
+            │   └── page.tsx            # 10. Rujukan Juknis
+            ├── tkpi-2020/
+            │   └── page.tsx            # 11. TKPI 2020
+            └── arsip/
+                └── page.tsx            # 12. Arsip (klik tanggal -> semua dokumen & isian)
+2. Alur Setup Otomatis Neon ↔ Vercel & Strategi Migrasi Aman
+A. Menghubungkan Repo ke Vercel + Integrasi Neon
+Push kode beserta folder drizzle/ (hasil npm run db:generate) ke repository GitHub.
+Di Vercel Dashboard → Add New Project, impor repo GitHub tersebut (jangan klik Deploy dulu jika ingin menyambungkan DB terlebih dahulu, atau deploy ulang setelah integrasi aktif).
+Buka tab Storage / Integrations → Neon lalu hubungkan ke proyek Neon Anda (mis. cabang main untuk Production, dan fitur Database Branching otomatis untuk Preview Deployment jika diinginkan).
+Integrasi Neon otomatis menyuntikkan Environment Variables ke Vercel:
+DATABASE_URL — URL pooled (PgBouncer) untuk runtime Serverless Function.
+DATABASE_URL_UNPOOLED — URL koneksi langsung (direct) yang ideal untuk DDL/migrasi (drizzle-kit / migrate()).
+PGHOST, PGUSER, PGPASSWORD, PGDATABASE (opsional/otomatis dari Neon).
+Saat vercel-build berjalan, Vercel menjalankan migrasi SQL yang terversioning di folder drizzle/ menggunakan DATABASE_URL_UNPOOLED (fallback ke DATABASE_URL), lalu menjalankan next build.
+B. Perbedaan Migrasi di CI/CD / Build Command vs Runtime
+Aspek	Build / CI-CD (vercel-build / GitHub Actions)	Runtime (di dalam API route / Server Component)
+Keamanan & Atomisitas	Aman — dijalankan sekali per rilis sebelum trafik dialihkan ke deployment baru.	Berisiko — banyak instance serverless cold-start dapat memicu DDL paralel (race condition).
+Performa Request	Zero overhead pada request pengguna.	Menambah latensi cold start dan risiko timeout koneksi.
+Preview Deployment	Jika menggunakan Neon Branching, migrasi hanya berjalan di branch PR tanpa mengganggu produksi.	Berbahaya jika preview tanpa branch terpisah menyentuh DB produksi.
+Rollback & Audit	Tercatat rapi di tabel __drizzle_migrations dan log CI/CD.	Sulit dilacak dan berisiko menutupi error skema sebenarnya.
+Rekomendasi: Jalankan npm run db:migrate di tahap CI/CD / Build Command (bukan di runtime). Gunakan npm run db:push hanya saat eksperimen cepat di lokal, dan selalu commit file migrasi hasil npm run db:generate untuk staging/production.
+C. Strategi Mencegah Seed Ganda
+Karena @neondatabase/serverless (HTTP driver) bersifat stateless, pencegahan seed ganda tidak boleh mengandalkan variabel memori atau lock antar-request HTTP. Solusi yang dipakai di kode di bawah menggunakan 3 lapis perlindungan:
+Unique Constraints & Natural Keys (mis. code pada juknis_akg_standards, kode_bahan pada tkpi_items, email pada users).
+.onConflictDoNothing() pada setiap operasi insert di src/db/seed.ts.
+Tabel Ledger schema_seed_runs dengan seed_key unik (mis. initial_master_v1), sehingga setelah seed selesai tercatat, eksekusi ulang langsung dilewati secara atomik.
+Di vercel-build, seed dijalankan secara opsional hanya jika RUN_DB_SEED=true atau lewat perintah eksplisit npm run setup:db — sehingga deploy rutin tidak melakukan write yang tidak perlu.
+3. Kode Lengkap (Tanpa Placeholder)
+package.json
+JSON
+{
+  "name": "sispermbg-next",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev --turbopack",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:push": "drizzle-kit push",
+    "db:seed": "tsx src/db/seed.ts",
+    "db:studio": "drizzle-kit studio",
+    "setup:db": "tsx scripts/setup-db.ts",
+    "vercel-build": "tsx scripts/setup-db.ts --deploy && next build"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "dotenv": "^16.4.7",
+    "drizzle-orm": "^0.38.4",
+    "lucide-react": "^0.475.0",
+    "next": "^15.1.7",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.0.9",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "drizzle-kit": "^0.30.4",
+    "tailwindcss": "^4.0.9",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3"
+  }
+}
+next.config.ts
+Ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  reactStrictMode: true,
+  poweredByHeader: false,
+  serverExternalPackages: ["@neondatabase/serverless"],
+  images: {
+    unoptimized: true,
+  },
+};
+
+export default nextConfig;
+vercel.json
+JSON
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "installCommand": "npm ci",
+  "buildCommand": "npm run vercel-build",
+  "regions": ["sin1"],
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "no-store, max-age=0" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" }
+      ]
+    }
+  ]
+}
+drizzle.config.ts
+Ts
+import { defineConfig } from "drizzle-kit";
+import * as dotenv from "dotenv";
+
+dotenv.config({ path: ".env.local" });
+dotenv.config();
+
+const connectionString =
+  process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "";
+
+if (!connectionString) {
+  throw new Error(
+    "DATABASE_URL_UNPOOLED atau DATABASE_URL belum diatur. Isi di .env.local atau Vercel Environment Variables."
+  );
+}
+
+export default defineConfig({
+  dialect: "postgresql",
+  schema: "./src/db/schema/index.ts",
+  out: "./drizzle",
+  dbCredentials: {
+    url: connectionString,
+  },
+  strict: true,
+  verbose: true,
+});
+.env.example
+Env
+# Neon PostgreSQL (didapat otomatis dari Integrasi Neon di Vercel)
+DATABASE_URL="postgresql://USER:PASSWORD@ep-example-pooler.us-east-1.aws.neon.tech/neondb?sslmode=require"
+DATABASE_URL_UNPOOLED="postgresql://USER:PASSWORD@ep-example.us-east-1.aws.neon.tech/neondb?sslmode=require"
+
+# Set "true" hanya saat deploy pertama jika ingin scripts/setup-db.ts menjalankan seed awal otomatis
+RUN_DB_SEED="false"
+
+# Identitas app
+NEXT_PUBLIC_APP_NAME="SISPERMBG"
+src/db/index.ts
+Ts
+import { neon, type NeonQueryFunction } from "@neondatabase/serverless";
+import { drizzle, type NeonHttpDatabase } from "drizzle-orm/neon-http";
+import * as schema from "./schema";
+
+type AppDatabase = NeonHttpDatabase<typeof schema>;
+
+declare global {
+  var __sisperNeonClient: NeonQueryFunction<false, false> | undefined;
+  var __sisperDrizzleDb: AppDatabase | undefined;
+}
+
+function resolveDatabaseUrl(): string {
+  const url = process.env.DATABASE_URL || process.env.DATABASE_URL_UNPOOLED;
+  if (!url) {
+    throw new Error(
+      "Koneksi Neon gagal: variabel lingkungan DATABASE_URL belum dikonfigurasi."
+    );
+  }
+  return url;
+}
+
+export function getNeonSql(): NeonQueryFunction<false, false> {
+  if (!globalThis.__sisperNeonClient) {
+    globalThis.__sisperNeonClient = neon(resolveDatabaseUrl());
+  }
+  return globalThis.__sisperNeonClient;
+}
+
+export function getDb(): AppDatabase {
+  if (!globalThis.__sisperDrizzleDb) {
+    globalThis.__sisperDrizzleDb = drizzle(getNeonSql(), { schema });
+  }
+  return globalThis.__sisperDrizzleDb;
+}
+
+// Proxy singleton agar impor `db` aman saat `next build` sebelum env tersedia pada static analysis
+export const db: AppDatabase = new Proxy({} as AppDatabase, {
+  get(_target, prop, receiver) {
+    const instance = getDb();
+    const value = Reflect.get(instance, prop, receiver);
+    return typeof value === "function" ? value.bind(instance) : value;
+  },
+});
+
+export type { AppDatabase };
+src/db/schema/core.ts
+Ts
+import {
+  boolean,
+  index,
+  jsonb,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+import { relations } from "drizzle-orm";
+
+export const userRoleEnum = pgEnum("user_role", ["USER", "ADMIN"]);
+export const approvalStatusEnum = pgEnum("approval_status", [
+  "menunggu",
+  "aktif",
+  "diblokir",
+]);
+
+export const users = pgTable(
+  "users",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    email: varchar("email", { length: 191 }).notNull(),
+    displayName: varchar("display_name", { length: 160 }).notNull().default(""),
+    role: userRoleEnum("role").notNull().default("USER"),
+    approvalStatus: approvalStatusEnum("approval_status")
+      .notNull()
+      .default("menunggu"),
+    note: text("note").notNull().default(""),
+    lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
+    approvedAt: timestamp("approved_at", { withTimezone: true }),
+    approvedBy: varchar("approved_by", { length: 191 }).notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_users_email").on(t.email),
+    index("idx_users_approval_status").on(t.approvalStatus),
+  ]
+);
+
+export const sppgProfiles = pgTable(
+  "sppg_profiles",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    ownerUserId: uuid("owner_user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    idSppg: varchar("id_sppg", { length: 64 }).notNull().default(""),
+    namaLembaga: varchar("nama_lembaga", { length: 200 }).notNull(),
+    alamat: text("alamat").notNull().default(""),
+    kabKota: varchar("kab_kota", { length: 120 }).notNull().default(""),
+    provinsi: varchar("provinsi", { length: 120 }).notNull().default(""),
+    namaKepala: varchar("nama_kepala", { length: 160 }).notNull().default(""),
+    namaAhliGizi: varchar("nama_ahli_gizi", { length: 160 }).notNull().default(""),
+    noTelepon: varchar("no_telepon", { length: 40 }).notNull().default(""),
+    kopConfig: jsonb("kop_config")
+      .$type<{
+        baris1: string;
+        baris2: string;
+        baris3: string;
+        baris4: string;
+      }>()
+      .notNull()
+      .default({ baris1: "", baris2: "", baris3: "", baris4: "" }),
+    signatureConfig: jsonb("signature_config")
+      .$type<Record<string, string>>()
+      .notNull()
+      .default({}),
+    active: boolean("active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_sppg_profiles_owner").on(t.ownerUserId),
+    index("idx_sppg_profiles_id_sppg").on(t.idSppg),
+  ]
+);
+
+export const schemaSeedRuns = pgTable(
+  "schema_seed_runs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    seedKey: varchar("seed_key", { length: 120 }).notNull(),
+    description: text("description").notNull().default(""),
+    executedAt: timestamp("executed_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [uniqueIndex("uidx_schema_seed_runs_key").on(t.seedKey)]
+);
+
+export const usersRelations = relations(users, ({ one }) => ({
+  sppgProfile: one(sppgProfiles, {
+    fields: [users.id],
+    references: [sppgProfiles.ownerUserId],
+  }),
+}));
+
+export const sppgProfilesRelations = relations(sppgProfiles, ({ one }) => ({
+  owner: one(users, {
+    fields: [sppgProfiles.ownerUserId],
+    references: [users.id],
+  }),
+}));
+src/db/schema/referensi.ts
+Ts
+import {
+  index,
+  integer,
+  numeric,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+
+export const juknisAkgStandards = pgTable(
+  "juknis_akg_standards",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    code: varchar("code", { length: 64 }).notNull(),
+    nomorUrut: integer("nomor_urut").notNull(),
+    kelompokSasaran: varchar("kelompok_sasaran", { length: 160 }).notNull(),
+    distribusi: varchar("distribusi", { length: 80 }).notNull(),
+    rujukanAkgPct: varchar("rujukan_akg_pct", { length: 40 }).notNull(),
+    energiMin: numeric("energi_min", { precision: 8, scale: 2 }).notNull(),
+    energiMax: numeric("energi_max", { precision: 8, scale: 2 }).notNull(),
+    proteinMin: numeric("protein_min", { precision: 8, scale: 2 }).notNull(),
+    proteinMax: numeric("protein_max", { precision: 8, scale: 2 }).notNull(),
+    lemakMin: numeric("lemak_min", { precision: 8, scale: 2 }).notNull(),
+    lemakMax: numeric("lemak_max", { precision: 8, scale: 2 }).notNull(),
+    karbohidratMin: numeric("karbohidrat_min", { precision: 8, scale: 2 }).notNull(),
+    karbohidratMax: numeric("karbohidrat_max", { precision: 8, scale: 2 }).notNull(),
+    seratMin: numeric("serat_min", { precision: 8, scale: 2 })
+      .notNull()
+      .default("0"),
+    catatan: text("catatan").notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_juknis_code").on(t.code),
+    index("idx_juknis_nomor").on(t.nomorUrut),
+  ]
+);
+
+export const tkpiItems = pgTable(
+  "tkpi_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    kodeBahan: varchar("kode_bahan", { length: 40 }).notNull(),
+    namaBahan: varchar("nama_bahan", { length: 200 }).notNull(),
+    kategori: varchar("kategori", { length: 100 }).notNull(),
+    bddPct: numeric("bdd_pct", { precision: 6, scale: 2 })
+      .notNull()
+      .default("100"),
+    energiKkal: numeric("energi_kkal", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    proteinG: numeric("protein_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    lemakG: numeric("lemak_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    karbohidratG: numeric("karbohidrat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    seratG: numeric("serat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    kalsiumMg: numeric("kalsium_mg", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    besiMg: numeric("besi_mg", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    hargaDefaultPerKg: numeric("harga_default_per_kg", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0"),
+    sumber: varchar("sumber", { length: 60 }).notNull().default("TKPI 2020"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_tkpi_kode_bahan").on(t.kodeBahan),
+    index("idx_tkpi_nama_bahan").on(t.namaBahan),
+    index("idx_tkpi_kategori").on(t.kategori),
+  ]
+);
+src/db/schema/operasional.ts
+Ts
+import {
+  date,
+  index,
+  integer,
+  numeric,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+import { relations } from "drizzle-orm";
+import { sppgProfiles } from "./core";
+import { juknisAkgStandards, tkpiItems } from "./referensi";
+
+export const porsiTipeEnum = pgEnum("porsi_tipe", [
+  "kecil",
+  "besar",
+  "gabungan",
+]);
+
+export const pmDailyLogs = pgTable(
+  "pm_daily_logs",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    tanggal: date("tanggal").notNull(),
+    hariKe: integer("hari_ke").notNull().default(1),
+    totalKecil: integer("total_kecil").notNull().default(0),
+    totalBesar: integer("total_besar").notNull().default(0),
+    totalAlergi: integer("total_alergi").notNull().default(0),
+    totalSampel: integer("total_sampel").notNull().default(0),
+    totalPm: integer("total_pm").notNull().default(0),
+    catatan: text("catatan").notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_pm_daily_sppg_tanggal").on(t.sppgId, t.tanggal),
+    index("idx_pm_daily_tanggal").on(t.tanggal),
+  ]
+);
+
+export const pmUnits = pgTable(
+  "pm_units",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    pmLogId: uuid("pm_log_id")
+      .notNull()
+      .references(() => pmDailyLogs.id, { onDelete: "cascade" }),
+    namaUnit: varchar("nama_unit", { length: 180 }).notNull(),
+    tipeUnit: varchar("tipe_unit", { length: 40 }).notNull().default("sekolah"),
+    kategoriSasaran: varchar("kategori_sasaran", { length: 120 }).notNull(),
+    porsiKecil: integer("porsi_kecil").notNull().default(0),
+    porsiBesar: integer("porsi_besar").notNull().default(0),
+    alergiKecil: integer("alergi_kecil").notNull().default(0),
+    alergiBesar: integer("alergi_besar").notNull().default(0),
+    sampel: integer("sampel").notNull().default(0),
+    total: integer("total").notNull().default(0),
+  },
+  (t) => [index("idx_pm_units_log_id").on(t.pmLogId)]
+);
+
+export const masterMenus = pgTable(
+  "master_menus",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    tanggal: date("tanggal").notNull(),
+    hariKe: integer("hari_ke").notNull().default(1),
+    namaPaketMenu: varchar("nama_paket_menu", { length: 200 }).notNull(),
+    siklusLabel: varchar("siklus_label", { length: 80 }).notNull().default(""),
+    isLocked: integer("is_locked").notNull().default(0),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_master_menus_sppg_tanggal").on(t.sppgId, t.tanggal),
+    index("idx_master_menus_tanggal").on(t.tanggal),
+  ]
+);
+
+export const menuItems = pgTable(
+  "menu_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    masterMenuId: uuid("master_menu_id")
+      .notNull()
+      .references(() => masterMenus.id, { onDelete: "cascade" }),
+    sasaranId: uuid("sasaran_id").references(() => juknisAkgStandards.id, {
+      onDelete: "set null",
+    }),
+    porsiTipe: porsiTipeEnum("porsi_tipe").notNull().default("besar"),
+    kategoriHidangan: varchar("kategori_hidangan", { length: 80 })
+      .notNull()
+      .default("lauk_utama"),
+    namaHidangan: varchar("nama_hidangan", { length: 200 }).notNull(),
+    jumlahPm: integer("jumlah_pm").notNull().default(0),
+    urutan: integer("urutan").notNull().default(1),
+  },
+  (t) => [
+    index("idx_menu_items_master_menu_id").on(t.masterMenuId),
+    index("idx_menu_items_sasaran_id").on(t.sasaranId),
+  ]
+);
+
+export const menuItemIngredients = pgTable(
+  "menu_item_ingredients",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    menuItemId: uuid("menu_item_id")
+      .notNull()
+      .references(() => menuItems.id, { onDelete: "cascade" }),
+    tkpiItemId: uuid("tkpi_item_id").references(() => tkpiItems.id, {
+      onDelete: "set null",
+    }),
+    namaBahan: varchar("nama_bahan", { length: 200 }).notNull(),
+    beratBersihG: numeric("berat_bersih_g", { precision: 10, scale: 2 }).notNull(),
+    beratKotorG: numeric("berat_kotor_g", { precision: 10, scale: 2 }).notNull(),
+    hargaPerKg: numeric("harga_per_kg", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0"),
+    biayaPorsi: numeric("biaya_porsi", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0"),
+    energiKkal: numeric("energi_kkal", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    proteinG: numeric("protein_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    lemakG: numeric("lemak_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    karbohidratG: numeric("karbohidrat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    seratG: numeric("serat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+  },
+  (t) => [
+    index("idx_menu_ingredients_item_id").on(t.menuItemId),
+    index("idx_menu_ingredients_tkpi_id").on(t.tkpiItemId),
+  ]
+);
+
+export const menuNutritionSummaries = pgTable(
+  "menu_nutrition_summaries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    masterMenuId: uuid("master_menu_id")
+      .notNull()
+      .references(() => masterMenus.id, { onDelete: "cascade" }),
+    sasaranId: uuid("sasaran_id").references(() => juknisAkgStandards.id, {
+      onDelete: "set null",
+    }),
+    porsiTipe: porsiTipeEnum("porsi_tipe").notNull().default("besar"),
+    totalEnergiKkal: numeric("total_energi_kkal", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalProteinG: numeric("total_protein_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalLemakG: numeric("total_lemak_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalKarbohidratG: numeric("total_karbohidrat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalSeratG: numeric("total_serat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalBiayaPerPorsi: numeric("total_biaya_per_porsi", {
+      precision: 14,
+      scale: 2,
+    })
+      .notNull()
+      .default("0"),
+    statusAkg: varchar("status_akg", { length: 40 })
+      .notNull()
+      .default("belum_dinilai"),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_nutrition_summary_menu_sasaran_porsi").on(
+      t.masterMenuId,
+      t.sasaranId,
+      t.porsiTipe
+    ),
+  ]
+);
+
+export const sandboxSimulations = pgTable(
+  "sandbox_simulations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    namaSimulasi: varchar("nama_simulasi", { length: 200 }).notNull(),
+    sasaranId: uuid("sasaran_id").references(() => juknisAkgStandards.id, {
+      onDelete: "set null",
+    }),
+    beratTotalG: numeric("berat_total_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    energiKkal: numeric("energi_kkal", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    proteinG: numeric("protein_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    lemakG: numeric("lemak_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    karbohidratG: numeric("karbohidrat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    seratG: numeric("serat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [index("idx_sandbox_sppg_id").on(t.sppgId)]
+);
+
+export const sandboxIngredients = pgTable(
+  "sandbox_ingredients",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    simulationId: uuid("simulation_id")
+      .notNull()
+      .references(() => sandboxSimulations.id, { onDelete: "cascade" }),
+    tkpiItemId: uuid("tkpi_item_id").references(() => tkpiItems.id, {
+      onDelete: "set null",
+    }),
+    namaBahan: varchar("nama_bahan", { length: 200 }).notNull(),
+    gramasi: numeric("gramasi", { precision: 10, scale: 2 }).notNull(),
+  },
+  (t) => [index("idx_sandbox_ingredients_sim_id").on(t.simulationId)]
+);
+
+export const pmDailyLogsRelations = relations(pmDailyLogs, ({ one, many }) => ({
+  sppg: one(sppgProfiles, {
+    fields: [pmDailyLogs.sppgId],
+    references: [sppgProfiles.id],
+  }),
+  units: many(pmUnits),
+}));
+
+export const pmUnitsRelations = relations(pmUnits, ({ one }) => ({
+  dailyLog: one(pmDailyLogs, {
+    fields: [pmUnits.pmLogId],
+    references: [pmDailyLogs.id],
+  }),
+}));
+
+export const masterMenusRelations = relations(masterMenus, ({ one, many }) => ({
+  sppg: one(sppgProfiles, {
+    fields: [masterMenus.sppgId],
+    references: [sppgProfiles.id],
+  }),
+  items: many(menuItems),
+  nutritionSummaries: many(menuNutritionSummaries),
+}));
+
+export const menuItemsRelations = relations(menuItems, ({ one, many }) => ({
+  masterMenu: one(masterMenus, {
+    fields: [menuItems.masterMenuId],
+    references: [masterMenus.id],
+  }),
+  sasaran: one(juknisAkgStandards, {
+    fields: [menuItems.sasaranId],
+    references: [juknisAkgStandards.id],
+  }),
+  ingredients: many(menuItemIngredients),
+}));
+
+export const menuItemIngredientsRelations = relations(
+  menuItemIngredients,
+  ({ one }) => ({
+    menuItem: one(menuItems, {
+      fields: [menuItemIngredients.menuItemId],
+      references: [menuItems.id],
+    }),
+    tkpiItem: one(tkpiItems, {
+      fields: [menuItemIngredients.tkpiItemId],
+      references: [tkpiItems.id],
+    }),
+  })
+);
+
+export const sandboxSimulationsRelations = relations(
+  sandboxSimulations,
+  ({ one, many }) => ({
+    sppg: one(sppgProfiles, {
+      fields: [sandboxSimulations.sppgId],
+      references: [sppgProfiles.id],
+    }),
+    sasaran: one(juknisAkgStandards, {
+      fields: [sandboxSimulations.sasaranId],
+      references: [juknisAkgStandards.id],
+    }),
+    ingredients: many(sandboxIngredients),
+  })
+);
+src/db/schema/pengadaan.ts
+Ts
+import {
+  date,
+  index,
+  numeric,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+import { relations } from "drizzle-orm";
+import { sppgProfiles } from "./core";
+import { masterMenus } from "./operasional";
+import { tkpiItems } from "./referensi";
+
+export const poStatusEnum = pgEnum("po_status", [
+  "draft",
+  "diajukan",
+  "disetujui",
+  "selesai",
+]);
+
+export const poKindEnum = pgEnum("po_kind", [
+  "otomatis",
+  "bahan_baku",
+  "bumbu",
+  "custom",
+]);
+
+export const suppliers = pgTable(
+  "suppliers",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    namaSupplier: varchar("nama_supplier", { length: 180 }).notNull(),
+    kontak: varchar("kontak", { length: 80 }).notNull().default(""),
+    alamat: text("alamat").notNull().default(""),
+    kategori: varchar("kategori", { length: 80 }).notNull().default("umum"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [index("idx_suppliers_sppg_id").on(t.sppgId)]
+);
+
+export const foodCostEntries = pgTable(
+  "food_cost_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    masterMenuId: uuid("master_menu_id").references(() => masterMenus.id, {
+      onDelete: "set null",
+    }),
+    tanggal: date("tanggal").notNull(),
+    kelompokBahan: varchar("kelompok_bahan", { length: 120 }).notNull(),
+    totalPorsi: numeric("total_porsi", { precision: 12, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalBiayaBahan: numeric("total_biaya_bahan", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    biayaBumbuPersen: numeric("biaya_bumbu_persen", { precision: 5, scale: 2 })
+      .notNull()
+      .default("10"),
+    totalBiayaAkhir: numeric("total_biaya_akhir", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    index("idx_food_cost_sppg_tanggal").on(t.sppgId, t.tanggal),
+    index("idx_food_cost_master_menu_id").on(t.masterMenuId),
+  ]
+);
+
+export const purchaseOrders = pgTable(
+  "purchase_orders",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    supplierId: uuid("supplier_id").references(() => suppliers.id, {
+      onDelete: "set null",
+    }),
+    nomorPo: varchar("nomor_po", { length: 80 }).notNull(),
+    tanggal: date("tanggal").notNull(),
+    jenis: poKindEnum("jenis").notNull().default("bahan_baku"),
+    judulLembar: varchar("judul_lembar", { length: 200 }).notNull(),
+    kepada: varchar("kepada", { length: 200 }).notNull().default(""),
+    status: poStatusEnum("status").notNull().default("draft"),
+    totalBelanja: numeric("total_belanja", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    catatan: text("catatan").notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_po_sppg_nomor").on(t.sppgId, t.nomorPo),
+    index("idx_po_sppg_tanggal").on(t.sppgId, t.tanggal),
+    index("idx_po_status").on(t.status),
+  ]
+);
+
+export const purchaseOrderItems = pgTable(
+  "purchase_order_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    purchaseOrderId: uuid("purchase_order_id")
+      .notNull()
+      .references(() => purchaseOrders.id, { onDelete: "cascade" }),
+    tkpiItemId: uuid("tkpi_item_id").references(() => tkpiItems.id, {
+      onDelete: "set null",
+    }),
+    namaBahan: varchar("nama_bahan", { length: 200 }).notNull(),
+    satuan: varchar("satuan", { length: 40 }).notNull().default("Kg"),
+    qty: numeric("qty", { precision: 12, scale: 3 }).notNull().default("0"),
+    hargaSatuan: numeric("harga_satuan", { precision: 14, scale: 2 })
+      .notNull()
+      .default("0"),
+    subtotal: numeric("subtotal", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    keterangan: varchar("keterangan", { length: 255 }).notNull().default(""),
+  },
+  (t) => [index("idx_po_items_order_id").on(t.purchaseOrderId)]
+);
+
+export const purchaseOrdersRelations = relations(
+  purchaseOrders,
+  ({ one, many }) => ({
+    sppg: one(sppgProfiles, {
+      fields: [purchaseOrders.sppgId],
+      references: [sppgProfiles.id],
+    }),
+    supplier: one(suppliers, {
+      fields: [purchaseOrders.supplierId],
+      references: [suppliers.id],
+    }),
+    items: many(purchaseOrderItems),
+  })
+);
+
+export const purchaseOrderItemsRelations = relations(
+  purchaseOrderItems,
+  ({ one }) => ({
+    purchaseOrder: one(purchaseOrders, {
+      fields: [purchaseOrderItems.purchaseOrderId],
+      references: [purchaseOrders.id],
+    }),
+    tkpiItem: one(tkpiItems, {
+      fields: [purchaseOrderItems.tkpiItemId],
+      references: [tkpiItems.id],
+    }),
+  })
+);
+src/db/schema/arsip.ts
+Ts
+import {
+  boolean,
+  date,
+  index,
+  integer,
+  jsonb,
+  numeric,
+  pgEnum,
+  pgTable,
+  text,
+  timestamp,
+  uniqueIndex,
+  uuid,
+  varchar,
+} from "drizzle-orm/pg-core";
+import { relations } from "drizzle-orm";
+import { sppgProfiles, users } from "./core";
+
+export const archiveDocSourceEnum = pgEnum("archive_doc_source", [
+  "pm",
+  "master_menu",
+  "nilai_gizi",
+  "food_cost",
+  "po_bahan",
+  "ikss",
+  "sop",
+  "lainnya",
+]);
+
+export const ikssReports = pgTable(
+  "ikss_reports",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    tanggal: date("tanggal").notNull(),
+    hariKe: integer("hari_ke").notNull().default(1),
+    sheetTitle: varchar("sheet_title", { length: 180 }).notNull(),
+    namaMenu: varchar("nama_menu", { length: 200 }).notNull(),
+    jumlahPm: integer("jumlah_pm").notNull().default(0),
+    energiKkal: numeric("energi_kkal", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    proteinG: numeric("protein_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    lemakG: numeric("lemak_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    karbohidratG: numeric("karbohidrat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    seratG: numeric("serat_g", { precision: 10, scale: 2 })
+      .notNull()
+      .default("0"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [index("idx_ikss_sppg_tanggal").on(t.sppgId, t.tanggal)]
+);
+
+export const ikssPhotos = pgTable(
+  "ikss_photos",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    ikssReportId: uuid("ikss_report_id")
+      .notNull()
+      .references(() => ikssReports.id, { onDelete: "cascade" }),
+    imageUrl: text("image_url").notNull(),
+    caption: varchar("caption", { length: 255 }).notNull().default(""),
+    posted: boolean("posted").notNull().default(false),
+    postedAt: timestamp("posted_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [index("idx_ikss_photos_report_id").on(t.ikssReportId)]
+);
+
+export const sopRecords = pgTable(
+  "sop_records",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    tanggal: date("tanggal").notNull(),
+    planTitle: varchar("plan_title", { length: 200 }).notNull(),
+    organoleptikPemeriksa: varchar("organoleptik_pemeriksa", { length: 160 })
+      .notNull()
+      .default(""),
+    organoleptikKesimpulan: text("organoleptik_kesimpulan").notNull().default(""),
+    sampelPetugas: varchar("sampel_petugas", { length: 160 }).notNull().default(""),
+    penyimpananKode: varchar("penyimpanan_kode", { length: 80 }).notNull().default(""),
+    penyimpananKondisi: varchar("penyimpanan_kondisi", { length: 120 })
+      .notNull()
+      .default(""),
+    suhuMasakPayload: jsonb("suhu_masak_payload")
+      .$type<Array<{ namaMakanan: string; suhuC: string }>>()
+      .notNull()
+      .default([]),
+    suhuOmprengPayload: jsonb("suhu_ompreng_payload")
+      .$type<Array<{ namaMakanan: string; suhuC: string }>>()
+      .notNull()
+      .default([]),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [index("idx_sop_sppg_tanggal").on(t.sppgId, t.tanggal)]
+);
+
+export const sopOrganoleptikItems = pgTable(
+  "sop_organoleptik_items",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sopRecordId: uuid("sop_record_id")
+      .notNull()
+      .references(() => sopRecords.id, { onDelete: "cascade" }),
+    namaHidangan: varchar("nama_hidangan", { length: 200 }).notNull(),
+    rasa: varchar("rasa", { length: 40 }).notNull().default("Baik"),
+    warna: varchar("warna", { length: 40 }).notNull().default("Baik"),
+    aroma: varchar("aroma", { length: 40 }).notNull().default("Baik"),
+    tekstur: varchar("tekstur", { length: 40 }).notNull().default("Baik"),
+    waktuUji: varchar("waktu_uji", { length: 40 }).notNull().default(""),
+    keterangan: text("keterangan").notNull().default(""),
+  },
+  (t) => [index("idx_sop_organoleptik_record_id").on(t.sopRecordId)]
+);
+
+export const archiveEntries = pgTable(
+  "archive_entries",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    sppgId: uuid("sppg_id")
+      .notNull()
+      .references(() => sppgProfiles.id, { onDelete: "cascade" }),
+    tanggal: date("tanggal").notNull(),
+    hariKe: integer("hari_ke").notNull().default(1),
+    ringkasan: text("ringkasan").notNull().default(""),
+    totalPm: integer("total_pm").notNull().default(0),
+    totalFoodCost: numeric("total_food_cost", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    totalPo: numeric("total_po", { precision: 16, scale: 2 })
+      .notNull()
+      .default("0"),
+    modulTerisi: jsonb("modul_terisi").$type<string[]>().notNull().default([]),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    uniqueIndex("uidx_archive_entries_sppg_tanggal").on(t.sppgId, t.tanggal),
+    index("idx_archive_entries_tanggal").on(t.tanggal),
+  ]
+);
+
+export const archiveDocuments = pgTable(
+  "archive_documents",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    archiveEntryId: uuid("archive_entry_id")
+      .notNull()
+      .references(() => archiveEntries.id, { onDelete: "cascade" }),
+    createdByUserId: uuid("created_by_user_id").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    source: archiveDocSourceEnum("source").notNull().default("lainnya"),
+    judulDokumen: varchar("judul_dokumen", { length: 220 }).notNull(),
+    format: varchar("format", { length: 24 }).notNull().default("snapshot"),
+    payload: jsonb("payload")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default({}),
+    fileUrl: text("file_url").notNull().default(""),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (t) => [
+    index("idx_archive_docs_entry_id").on(t.archiveEntryId),
+    index("idx_archive_docs_source").on(t.source),
+  ]
+);
+
+export const ikssReportsRelations = relations(ikssReports, ({ one, many }) => ({
+  sppg: one(sppgProfiles, {
+    fields: [ikssReports.sppgId],
+    references: [sppgProfiles.id],
+  }),
+  photos: many(ikssPhotos),
+}));
+
+export const sopRecordsRelations = relations(sopRecords, ({ one, many }) => ({
+  sppg: one(sppgProfiles, {
+    fields: [sopRecords.sppgId],
+    references: [sppgProfiles.id],
+  }),
+  organoleptikItems: many(sopOrganoleptikItems),
+}));
+
+export const archiveEntriesRelations = relations(
+  archiveEntries,
+  ({ one, many }) => ({
+    sppg: one(sppgProfiles, {
+      fields: [archiveEntries.sppgId],
+      references: [sppgProfiles.id],
+    }),
+    documents: many(archiveDocuments),
+  })
+);
+src/db/schema/index.ts
+Ts
+export * from "./core";
+export * from "./referensi";
+export * from "./operasional";
+export * from "./pengadaan";
+export * from "./arsip";
+src/db/seed.ts
+Ts
+import * as dotenv from "dotenv";
+import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/neon-http";
+import { neon } from "@neondatabase/serverless";
+import * as schema from "./schema";
+
+dotenv.config({ path: ".env.local" });
+dotenv.config();
+
+const INITIAL_SEED_KEY = "initial_master_v1";
+
+const DEFAULT_JUKNIS_STANDARDS = [
+  {
+    code: "paud_tk_ra",
+    nomorUrut: 1,
+    kelompokSasaran: "Peserta Didik PAUD / TK / RA",
+    distribusi: "Pagi",
+    rujukanAkgPct: "20-25%",
+    energiMin: "280.00",
+    energiMax: "350.00",
+    proteinMin: "7.00",
+    proteinMax: "10.00",
+    lemakMin: "9.00",
+    lemakMax: "12.00",
+    karbohidratMin: "42.00",
+    karbohidratMax: "55.00",
+    seratMin: "4.00",
+    catatan: "Acuan standar porsi kecil PAUD/TK/RA.",
+  },
+  {
+    code: "sd_kelas_1_3",
+    nomorUrut: 2,
+    kelompokSasaran: "Siswa SD/MI/SLB Kelas 1-3",
+    distribusi: "Pagi",
+    rujukanAkgPct: "20-25%",
+    energiMin: "330.00",
+    energiMax: "413.00",
+    proteinMin: "8.00",
+    proteinMax: "10.00",
+    lemakMin: "11.00",
+    lemakMax: "13.80",
+    karbohidratMin: "50.00",
+    karbohidratMax: "62.50",
+    seratMin: "4.50",
+    catatan: "Acuan standar porsi kecil SD kelas rendah.",
+  },
+  {
+    code: "sd_kelas_4_6",
+    nomorUrut: 3,
+    kelompokSasaran: "Siswa SD/MI/SLB Kelas 4-6",
+    distribusi: "Siang",
+    rujukanAkgPct: "30-35%",
+    energiMin: "585.00",
+    energiMax: "683.00",
+    proteinMin: "15.80",
+    proteinMax: "18.40",
+    lemakMin: "19.50",
+    lemakMax: "22.80",
+    karbohidratMin: "87.00",
+    karbohidratMax: "101.50",
+    seratMin: "6.00",
+    catatan: "Acuan standar porsi besar SD kelas tinggi.",
+  },
+  {
+    code: "smp_mts_smplb",
+    nomorUrut: 4,
+    kelompokSasaran: "Siswa SMP/MTs/SMPLB",
+    distribusi: "Siang",
+    rujukanAkgPct: "30-35%",
+    energiMin: "630.00",
+    energiMax: "735.00",
+    proteinMin: "18.00",
+    proteinMax: "21.00",
+    lemakMin: "21.00",
+    lemakMax: "24.50",
+    karbohidratMin: "90.00",
+    karbohidratMax: "108.00",
+    seratMin: "6.50",
+    catatan: "Acuan standar porsi besar SMP/MTs.",
+  },
+];
+
+const DEFAULT_TKPI_ITEMS = [
+  {
+    kodeBahan: "TP001",
+    namaBahan: "Beras giling putih",
+    kategori: "Serealia",
+    bddPct: "100.00",
+    energiKkal: "357.00",
+    proteinG: "8.40",
+    lemakG: "1.70",
+    karbohidratG: "77.10",
+    seratG: "0.20",
+    kalsiumMg: "147.00",
+    besiMg: "1.80",
+    hargaDefaultPerKg: "15000.00",
+  },
+  {
+    kodeBahan: "TP002",
+    namaBahan: "Daging ayam ras segar",
+    kategori: "Daging & Unggas",
+    bddPct: "58.00",
+    energiKkal: "298.00",
+    proteinG: "18.20",
+    lemakG: "25.00",
+    karbohidratG: "0.00",
+    seratG: "0.00",
+    kalsiumMg: "14.00",
+    besiMg: "1.50",
+    hargaDefaultPerKg: "38000.00",
+  },
+  {
+    kodeBahan: "TP003",
+    namaBahan: "Telur ayam ras segar",
+    kategori: "Telur",
+    bddPct: "89.00",
+    energiKkal: "154.00",
+    proteinG: "12.40",
+    lemakG: "10.80",
+    karbohidratG: "0.70",
+    seratG: "0.00",
+    kalsiumMg: "86.00",
+    besiMg: "3.00",
+    hargaDefaultPerKg: "29000.00",
+  },
+  {
+    kodeBahan: "TP004",
+    namaBahan: "Tempe kedelai murni",
+    kategori: "Kacang-kacangan",
+    bddPct: "100.00",
+    energiKkal: "201.00",
+    proteinG: "20.80",
+    lemakG: "8.80",
+    karbohidratG: "13.50",
+    seratG: "1.40",
+    kalsiumMg: "155.00",
+    besiMg: "4.00",
+    hargaDefaultPerKg: "16000.00",
+  },
+  {
+    kodeBahan: "TP005",
+    namaBahan: "Wortel segar",
+    kategori: "Sayuran",
+    bddPct: "80.00",
+    energiKkal: "36.00",
+    proteinG: "1.00",
+    lemakG: "0.60",
+    karbohidratG: "7.90",
+    seratG: "1.00",
+    kalsiumMg: "45.00",
+    besiMg: "1.00",
+    hargaDefaultPerKg: "14000.00",
+  },
+];
+
+export async function runIdempotentSeed(connectionString: string): Promise<{
+  skipped: boolean;
+  seedKey: string;
+}> {
+  const sql = neon(connectionString);
+  const db = drizzle(sql, { schema });
+
+  const existing = await db
+    .select({ id: schema.schemaSeedRuns.id })
+    .from(schema.schemaSeedRuns)
+    .where(eq(schema.schemaSeedRuns.seedKey, INITIAL_SEED_KEY))
+    .limit(1);
+
+  if (existing.length > 0) {
+    console.log(`[seed] Dilewati: ${INITIAL_SEED_KEY} sudah pernah dijalankan.`);
+    return { skipped: true, seedKey: INITIAL_SEED_KEY };
+  }
+
+  await db
+    .insert(schema.juknisAkgStandards)
+    .values(DEFAULT_JUKNIS_STANDARDS)
+    .onConflictDoNothing({ target: schema.juknisAkgStandards.code });
+
+  await db
+    .insert(schema.tkpiItems)
+    .values(DEFAULT_TKPI_ITEMS)
+    .onConflictDoNothing({ target: schema.tkpiItems.kodeBahan });
+
+  await db
+    .insert(schema.schemaSeedRuns)
+    .values({
+      seedKey: INITIAL_SEED_KEY,
+      description: "Seed awal standar AKG Juknis dan katalog dasar TKPI 2020.",
+    })
+    .onConflictDoNothing({ target: schema.schemaSeedRuns.seedKey });
+
+  console.log(`[seed] Berhasil menjalankan ${INITIAL_SEED_KEY}.`);
+  return { skipped: false, seedKey: INITIAL_SEED_KEY };
+}
+
+const isDirectExecution =
+  typeof process !== "undefined" &&
+  process.argv[1]?.toLowerCase().endsWith("seed.ts");
+
+if (isDirectExecution) {
+  const url = process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "";
+  if (!url) {
+    console.error("[seed] DATABASE_URL_UNPOOLED atau DATABASE_URL belum diatur.");
+    process.exit(1);
+  }
+  runIdempotentSeed(url)
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error("[seed] Gagal menjalankan seed:", err);
+      process.exit(1);
+    });
+}
+scripts/setup-db.ts
+Ts
+import fs from "node:fs";
+import path from "node:path";
+import * as dotenv from "dotenv";
+import { neon } from "@neondatabase/serverless";
+import { drizzle } from "drizzle-orm/neon-http";
+import { migrate } from "drizzle-orm/neon-http/migrator";
+import { runIdempotentSeed } from "../src/db/seed";
+
+dotenv.config({ path: ".env.local" });
+dotenv.config();
+
+async function main() {
+  const args = new Set(process.argv.slice(2));
+  const isDeployMode = args.has("--deploy");
+  const shouldSeed =
+    args.has("--with-seed") ||
+    process.env.RUN_DB_SEED?.toLowerCase() === "true" ||
+    !isDeployMode;
+
+  const connectionString =
+    process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || "";
+
+  if (!connectionString) {
+    throw new Error(
+      "DATABASE_URL_UNPOOLED atau DATABASE_URL tidak ditemukan di Environment Variables."
+    );
+  }
+
+  const sql = neon(connectionString);
+  const ping = await sql`SELECT NOW() AS server_time`;
+  console.log(`[setup-db] Koneksi Neon OK (${String(ping[0]?.server_time ?? "")}).`);
+
+  const migrationsFolder = path.resolve(process.cwd(), "drizzle");
+  const journalFile = path.join(migrationsFolder, "meta", "_journal.json");
+
+  if (!fs.existsSync(journalFile)) {
+    throw new Error(
+      "Folder migrasi ./drizzle/meta/_journal.json belum ada. Jalankan `npm run db:generate` lalu commit folder drizzle/ ke Git."
+    );
+  }
+
+  const db = drizzle(sql);
+  console.log("[setup-db] Menjalankan migrasi skema...");
+  await migrate(db, { migrationsFolder });
+  console.log("[setup-db] Migrasi skema selesai.");
+
+  if (shouldSeed) {
+    const result = await runIdempotentSeed(connectionString);
+    console.log(
+      result.skipped
+        ? `[setup-db] Seed dilewati (${result.seedKey} sudah tercatat).`
+        : `[setup-db] Seed awal selesai (${result.seedKey}).`
+    );
+  } else {
+    console.log(
+      "[setup-db] Mode deploy: seed dilewati (aktifkan RUN_DB_SEED=true bila ingin seed awal otomatis)."
+    );
+  }
+}
+
+main()
+  .then(() => process.exit(0))
+  .catch((err) => {
+    console.error("[setup-db] Gagal:", err);
+    process.exit(1);
+  });
+src/app/api/health/route.ts
+Ts
+import { NextResponse } from "next/server";
+import { sql } from "drizzle-orm";
+import { db } from "@/db";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const REQUIRED_TABLES = [
+  "users",
+  "sppg_profiles",
+  "schema_seed_runs",
+  "juknis_akg_standards",
+  "tkpi_items",
+  "pm_daily_logs",
+  "pm_units",
+  "master_menus",
+  "menu_items",
+  "menu_item_ingredients",
+  "menu_nutrition_summaries",
+  "sandbox_simulations",
+  "sandbox_ingredients",
+  "suppliers",
+  "food_cost_entries",
+  "purchase_orders",
+  "purchase_order_items",
+  "ikss_reports",
+  "ikss_photos",
+  "sop_records",
+  "sop_organoleptik_items",
+  "archive_entries",
+  "archive_documents",
+] as const;
+
+export async function GET() {
+  const startedAt = Date.now();
+
+  if (!process.env.DATABASE_URL && !process.env.DATABASE_URL_UNPOOLED) {
+    return NextResponse.json(
+      {
+        ok: false,
+        database: "unconfigured",
+        error: "Variabel DATABASE_URL belum diatur di server.",
+      },
+      { status: 503 }
+    );
+  }
+
+  try {
+    const timeRes = await db.execute<{ server_time: string }>(
+      sql`SELECT NOW()::text AS server_time`
+    );
+    const tablesRes = await db.execute<{ table_name: string }>(
+      sql`
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = 'public'
+      `
+    );
+
+    const existingTables = new Set(
+      (tablesRes.rows || []).map((row) => String(row.table_name))
+    );
+    const missingTables = REQUIRED_TABLES.filter(
+      (name) => !existingTables.has(name)
+    );
+    const latencyMs = Date.now() - startedAt;
+
+    const healthy = missingTables.length === 0;
+    return NextResponse.json(
+      {
+        ok: healthy,
+        database: "connected",
+        latencyMs,
+        serverTime: String(timeRes.rows?.[0]?.server_time ?? ""),
+        tables: {
+          required: REQUIRED_TABLES.length,
+          present: REQUIRED_TABLES.length - missingTables.length,
+          missing: missingTables,
+        },
+      },
+      { status: healthy ? 200 : 503 }
+    );
+  } catch (err) {
+    const message =
+      err instanceof Error ? err.message : "Gagal memeriksa koneksi Neon.";
+    return NextResponse.json(
+      {
+        ok: false,
+        database: "error",
+        latencyMs: Date.now() - startedAt,
+        error: message,
+      },
+      { status: 503 }
+    );
+  }
+}
+4. Urutan Perintah Terminal (Uji Lokal & Deploy Pertama)
+A. Persiapan & Uji Lokal
+Bash
+# 1. Buat proyek & pasang dependensi
+mkdir sispermbg-next && cd sispermbg-next
+npm install
+
+# 2. Salin env lokal lalu isi DATABASE_URL dan DATABASE_URL_UNPOOLED dari Neon Console
+cp .env.example .env.local
+
+# 3. Generate migrasi SQL dari src/db/schema/ (wajib di-commit ke Git)
+npm run db:generate
+
+# 4. Jalankan setup database sekali jalan (ping Neon + migrate + seed idempoten)
+npm run setup:db
+
+# 5. Verifikasi idempotensi seed (eksekusi ke-2 akan dilewati otomatis)
+npm run db:seed
+
+# 6. Typecheck & jalankan dev server
+npm run typecheck
+npm run dev
+Uji endpoint health di terminal lain:
+Bash
+curl -i http://127.0.0.1:3000/api/health
+Status HTTP harus 200 dengan "ok": true dan "missing": [].
+B. Deploy Pertama ke Vercel
+Bash
+# 1. Commit seluruh kode termasuk folder drizzle/
+git init
+git add .
+git commit -m "feat: initial Next.js + Drizzle + Neon PostgreSQL setup"
+git branch -M main
+git remote add origin https://github.com/USERNAME/sispermbg-next.git
+git push -u origin main
+Hubungkan repo di Vercel Dashboard, lalu aktifkan Integrasi Neon agar DATABASE_URL dan DATABASE_URL_UNPOOLED terpasang otomatis.
+Untuk deploy pertama saja, tambahkan RUN_DB_SEED=true di Environment Variables agar seed awal langsung masuk bersama migrasi; setelah berhasil, ubah kembali ke false.
+Setelah deploy selesai, buka https://NAMA-PROYEK.vercel.app/api/health untuk memastikan koneksi produksi dan seluruh tabel dalam status sehat.

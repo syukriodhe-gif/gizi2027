@@ -122,6 +122,8 @@ const ArsipTab = lazyWithRetry(() => import("./components/ArsipTab"));
 const IkssMenuTab = lazyWithRetry(() => import("./components/IkssMenuTab"));
 const FormSopTab = lazyWithRetry(() => import("./components/FormSopTab"));
 const AdminPanel = lazyWithRetry(() => import("./components/AdminPanel"));
+const GoogleSheetsDbTab = lazyWithRetry(() => import("./components/GoogleSheetsDbTab"));
+const OperationalLogsTab = lazyWithRetry(() => import("./components/OperationalLogsTab"));
 
 // Icons & Animation
 import {
@@ -179,6 +181,8 @@ import {
   ChevronDown,
   ChevronUp,
   HardDrive,
+  FileSpreadsheet,
+  Activity,
 } from "lucide-react";
 import SaveLockStatusBar, { WorkspaceSaveSyncProps } from "./components/SaveLockStatusBar";
 import { NOTIF_MESSAGES, type NoticeTone } from "./lib/notifications";
@@ -9530,6 +9534,8 @@ export default function App() {
     { id: "ikss", label: "Menu IKSS", shortLabel: "IKSS", icon: ClipboardList, color: "text-emerald-600", group: "dokumen", hint: "Rekap nilai gizi & foto" },
     { id: "sop", label: "Form SOP", shortLabel: "SOP", icon: ClipboardCheck, color: "text-teal-600", group: "dokumen", hint: "Organoleptik, sampel & suhu" },
     { id: "arsip", label: "Arsip Dokumen", shortLabel: "Arsip", icon: Archive, color: "text-indigo-600", group: "dokumen", hint: "Lihat semua isian & dokumen per tanggal" },
+    { id: "gsheets", label: "Google Sheets DB", shortLabel: "Sheets DB", icon: FileSpreadsheet, color: "text-emerald-600", group: "dokumen", hint: "Setup database otomatis & sinkron ke Google Sheets" },
+    { id: "oplogs", label: "Log Operasional", shortLabel: "Log Ops", icon: Activity, color: "text-indigo-600", group: "dokumen", hint: "Catat menu, HACCP, suhu & stok terisolasi di Neon" },
     { id: "tkpi", label: "Database TKPI 2020", shortLabel: "TKPI", icon: Database, color: "text-rose-500", group: "referensi", hint: "Katalog bahan & nilai gizi" },
     { id: "handbook", label: "Handbook", shortLabel: "Handbook", icon: Book, color: "text-indigo-500", group: "referensi", hint: "Cover & pedoman SPPG" },
     ...(isAdminUser
@@ -10423,6 +10429,29 @@ export default function App() {
               setActiveTab(tabId);
               window.scrollTo({ top: 0, behavior: "smooth" });
             }}
+          />
+        )}
+
+        {activeTab === "gsheets" && (
+          <GoogleSheetsDbTab
+            userUid={user?.uid}
+            userEmail={user?.email || undefined}
+            profile={profile}
+            harianPM={harianPM}
+            masterMenu={masterMenu}
+            foodCostDays={foodCostDays}
+            activeTenantId={activeTenant?.id || null}
+            onNotify={(msg, tone) => showGlobalToast(msg, tone || "success", 4000)}
+          />
+        )}
+
+        {activeTab === "oplogs" && (
+          <OperationalLogsTab
+            activeTenant={activeTenant}
+            getIdToken={() => getActiveFirebaseIdToken(false).catch(() => null)}
+            userEmail={user?.email || undefined}
+            isCloudActive={isCloudActive && !isDemoUser}
+            onNotify={(msg, tone) => showGlobalToast(msg, tone || "success", 3800)}
           />
         )}
 

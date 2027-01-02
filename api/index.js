@@ -3983,7 +3983,7 @@ var SAFE_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
 var SAFE_MODULE_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
 var SAFE_IDEMPOTENCY_PATTERN = /^[a-zA-Z0-9_.:-]{4,128}$/;
 var ISO_DATE_PATTERN2 = /^\d{4}-\d{2}-\d{2}$/;
-var WRITE_ROLES = /* @__PURE__ */ new Set(["owner", "admin", "member"]);
+var WRITE_ROLES = /* @__PURE__ */ new Set(["owner", "admin", "supervisor", "member"]);
 var tenantSchemaReadyForUrl = "";
 var tenantSchemaInFlight = null;
 var getNeonUrl = () => {
@@ -4030,7 +4030,7 @@ var TENANT_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS tenant_members (
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role text NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+    role text NOT NULL CHECK (role IN ('owner', 'admin', 'supervisor', 'member', 'viewer')),
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, user_id)
   )`,
@@ -4081,12 +4081,13 @@ async function ensureTenantSchemaReady() {
   })();
   return tenantSchemaInFlight;
 }
+var VALID_TENANT_ROLES = /* @__PURE__ */ new Set(["owner", "admin", "supervisor", "member", "viewer"]);
 var mapTenantRow = (r) => ({
   id: String(r.id),
   slug: String(r.slug || ""),
   name: String(r.name || "SPPG"),
   idSppg: String(r.id_sppg || ""),
-  role: ["owner", "admin", "member", "viewer"].includes(String(r.role)) ? String(r.role) : "member",
+  role: VALID_TENANT_ROLES.has(String(r.role)) ? String(r.role) : "member",
   createdAt: String(r.created_at || (/* @__PURE__ */ new Date()).toISOString())
 });
 async function getTenantMemberRole(userId, tenantId) {
@@ -4100,7 +4101,7 @@ async function getTenantMemberRole(userId, tenantId) {
   );
   const raw = rows[0]?.role;
   if (!raw) return null;
-  return ["owner", "admin", "member", "viewer"].includes(raw) ? raw : null;
+  return VALID_TENANT_ROLES.has(raw) ? raw : null;
 }
 async function ensureUserRow(params) {
   const sql = getSql();

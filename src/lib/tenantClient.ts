@@ -10,7 +10,19 @@
  *   unique idempotency_key so retries on weak mobile signal never duplicate rows.
  */
 
-export type TenantRole = "owner" | "admin" | "member" | "viewer";
+export type TenantRole = "owner" | "admin" | "supervisor" | "member" | "viewer";
+
+export interface OperationalLogRecord {
+  id: string;
+  tenantId: string;
+  createdBy: string;
+  module: string;
+  logDate: string | null;
+  idempotencyKey: string | null;
+  payload: Record<string, any>;
+  createdAt: string;
+  updatedAt: string;
+}
 
 export interface TenantInfo {
   id: string;
@@ -61,6 +73,9 @@ const writeQueue = (items: QueuedOperationalMutation[]): void => {
       OFFLINE_QUEUE_KEY,
       JSON.stringify(items.slice(-MAX_OFFLINE_QUEUE_ITEMS))
     );
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("sisper:ops-queue-changed", { detail: { count: items.length } }));
+    }
   } catch {}
 };
 
@@ -281,4 +296,48 @@ export async function flushOfflineOperationalQueue(
   return { flushed, remaining: remaining.length };
 }
 
+export async function fetchTenantRecordsRls(
+  idToken: string,
+  params: { tenantId?: string; module?: string; logDate?: string; limit?: number } = {}
+): Promise<{ ok: boolean; records: OperationalLogRecord[]; error?: string }> {
+  const qs = new URLSearchParams();
+  if (params.tenantId) qs.set("tenantId", params.tenantId);
+  if (params.module) qs.set("module", params.module);
+  if (params.logDate) qs.set("logDate", params.logDate);
+  if (params.limit) qs.set("limit", String(params.limit));
+  const query = qs.toString();
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 12000);
+  try {
+    const res = await fetch(`/api/v1/records${query ? `?${query}` : ""}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${idToken}` },
+      cache: "no-store",
+      signal: ac.signal,
+    });
+    const json = await res.json().catch(() => null);
+    if (!res.ok || !json?.ok) {
+      return {
+        ok: false,
+        records: [],
+        error: json?.error || "Gagal membaca log operasional dari Neon PostgreSQL.",
+      };
+    }
+    return {
+      ok: true,
+      records: Array.isArray(json.records) ? (json.records as OperationalLogRecord[]) : [],
+    };
+  } catch {
+    return {
+      ok: false,
+      records: [],
+      error: "Koneksi ke server log operasional tertunda.",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export const getPendingOfflineQueueCount = (): number => readQueue().length;
+export const getPendingOfflineQueueItems = (): QueuedOperationalMutation[] => readQueue();

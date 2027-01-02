@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import { isNeonConfigured } from "./neonDb.ts";
 
-export type TenantRole = "owner" | "admin" | "member" | "viewer";
+export type TenantRole = "owner" | "admin" | "supervisor" | "member" | "viewer";
 
 export interface TenantInfo {
   id: string;
@@ -54,7 +54,7 @@ const SAFE_MODULE_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
 const SAFE_IDEMPOTENCY_PATTERN = /^[a-zA-Z0-9_.:-]{4,128}$/;
 const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
-const WRITE_ROLES = new Set<TenantRole>(["owner", "admin", "member"]);
+const WRITE_ROLES = new Set<TenantRole>(["owner", "admin", "supervisor", "member"]);
 
 let tenantSchemaReadyForUrl = "";
 let tenantSchemaInFlight: Promise<boolean> | null = null;
@@ -123,7 +123,7 @@ const TENANT_SCHEMA_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS tenant_members (
     tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
     user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    role text NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+    role text NOT NULL CHECK (role IN ('owner', 'admin', 'supervisor', 'member', 'viewer')),
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (tenant_id, user_id)
   )`,
@@ -178,12 +178,14 @@ export async function ensureTenantSchemaReady(): Promise<boolean> {
   return tenantSchemaInFlight;
 }
 
+const VALID_TENANT_ROLES = new Set<string>(["owner", "admin", "supervisor", "member", "viewer"]);
+
 const mapTenantRow = (r: Record<string, any>): TenantInfo => ({
   id: String(r.id),
   slug: String(r.slug || ""),
   name: String(r.name || "SPPG"),
   idSppg: String(r.id_sppg || ""),
-  role: (["owner", "admin", "member", "viewer"].includes(String(r.role))
+  role: (VALID_TENANT_ROLES.has(String(r.role))
     ? String(r.role)
     : "member") as TenantRole,
   createdAt: String(r.created_at || new Date().toISOString()),
@@ -203,7 +205,7 @@ export async function getTenantMemberRole(
   )) as Array<{ role: string }>;
   const raw = rows[0]?.role;
   if (!raw) return null;
-  return (["owner", "admin", "member", "viewer"].includes(raw) ? raw : null) as TenantRole | null;
+  return (VALID_TENANT_ROLES.has(raw) ? raw : null) as TenantRole | null;
 }
 
 async function ensureUserRow(params: {

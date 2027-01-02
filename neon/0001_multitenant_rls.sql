@@ -47,7 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_users_last_active_tenant ON users (last_active_te
 CREATE TABLE IF NOT EXISTS tenant_members (
   tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  role text NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+  role text NOT NULL CHECK (role IN ('owner', 'admin', 'supervisor', 'member', 'viewer')),
   created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, user_id)
 );

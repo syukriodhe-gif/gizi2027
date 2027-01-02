@@ -22,6 +22,7 @@ interface TenantSwitcherProps {
 const ROLE_LABELS: Record<string, string> = {
   owner: "Owner",
   admin: "Admin",
+  supervisor: "Supervisor",
   member: "Anggota",
   viewer: "Viewer",
 };

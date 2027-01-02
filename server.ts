@@ -42,6 +42,51 @@ import {
   syncUserIkssMediaToNeon,
   updateNeonUserAccess,
 } from "./server/neonDb.ts";
+import {
+  createTenantForUser,
+  listTenantRecordsRls,
+  resolveTenantContextForUser,
+  selectActiveTenantForUser,
+  upsertTenantRecordRls,
+} from "./server/neonTenant.ts";
+
+const TENANT_COOKIE_NAME = "sisper_active_tenant";
+const TENANT_COOKIE_SECRET =
+  process.env.TENANT_COOKIE_SECRET || crypto.randomBytes(32).toString("hex");
+
+const signTenantCookieValue = (userId: string, tenantId: string): string => {
+  const payload = `${userId}.${tenantId}`;
+  const sig = crypto
+    .createHmac("sha256", TENANT_COOKIE_SECRET)
+    .update(payload)
+    .digest("hex")
+    .slice(0, 32);
+  return `${tenantId}.${sig}`;
+};
+
+const verifyTenantCookieValue = (
+  raw: unknown,
+  userId: string
+): string | null => {
+  const str = String(raw || "").trim();
+  const parts = str.split(".");
+  if (parts.length !== 2) return null;
+  const [tenantId, sig] = parts;
+  if (!tenantId || !sig || sig.length !== 32) return null;
+  const expected = crypto
+    .createHmac("sha256", TENANT_COOKIE_SECRET)
+    .update(`${userId}.${tenantId}`)
+    .digest("hex")
+    .slice(0, 32);
+  try {
+    const a = Buffer.from(sig, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    return tenantId;
+  } catch {
+    return null;
+  }
+};
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -7219,6 +7264,142 @@ export async function createApp(options?: {
     }
     const result = await loadWorkspaceFromNeon(authUser.uid);
     res.status(result.ok ? 200 : 400).json(result);
+  });
+
+  // =========================================================================
+  // Multi-Tenant Shared Schema + Row-Level Security (RLS) API Routes
+  // =========================================================================
+  app.get("/api/tenant/context", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const preferredFromCookie = verifyTenantCookieValue(
+      req.cookies?.[TENANT_COOKIE_NAME],
+      authUser.uid
+    );
+    const result = await resolveTenantContextForUser({
+      userId: authUser.uid,
+      email: authUser.email,
+      displayName: typeof req.query.displayName === "string" ? req.query.displayName : "",
+      namaSPPG: typeof req.query.namaSPPG === "string" ? req.query.namaSPPG : "",
+      idSPPG: typeof req.query.idSPPG === "string" ? req.query.idSPPG : "",
+      isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+      preferredTenantId: preferredFromCookie,
+    });
+    res.status(result.ok || !result.neonConfigured ? 200 : 500).json(result);
+  });
+
+  app.post("/api/tenant/select", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const tenantId = typeof req.body?.tenantId === "string" ? req.body.tenantId.trim() : "";
+    const result = await selectActiveTenantForUser({
+      userId: authUser.uid,
+      tenantId,
+    });
+    if (result.ok && result.activeTenant) {
+      res.setHeader(
+        "Set-Cookie",
+        `${TENANT_COOKIE_NAME}=${encodeURIComponent(
+          signTenantCookieValue(authUser.uid, result.activeTenant.id)
+        )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+      );
+    }
+    res.status(result.statusCode).json(result);
+  });
+
+  app.post("/api/tenant/create", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const name = typeof req.body?.name === "string" ? req.body.name : "";
+    const idSppg = typeof req.body?.idSppg === "string" ? req.body.idSppg : "";
+    const result = await createTenantForUser({
+      userId: authUser.uid,
+      email: authUser.email,
+      name,
+      idSppg,
+      isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+    });
+    if (result.ok && result.tenant) {
+      res.setHeader(
+        "Set-Cookie",
+        `${TENANT_COOKIE_NAME}=${encodeURIComponent(
+          signTenantCookieValue(authUser.uid, result.tenant.id)
+        )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+      );
+    }
+    res.status(result.statusCode).json(result);
+  });
+
+  app.get("/api/v1/records", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    let tenantId = typeof req.query.tenantId === "string" ? req.query.tenantId.trim() : "";
+    if (!tenantId) {
+      const ctx = await resolveTenantContextForUser({
+        userId: authUser.uid,
+        email: authUser.email,
+        isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+        preferredTenantId: verifyTenantCookieValue(req.cookies?.[TENANT_COOKIE_NAME], authUser.uid),
+      });
+      tenantId = ctx.activeTenant?.id || "";
+    }
+    const result = await listTenantRecordsRls({
+      userId: authUser.uid,
+      tenantId,
+      module: typeof req.query.module === "string" ? req.query.module : undefined,
+      logDate: typeof req.query.logDate === "string" ? req.query.logDate : undefined,
+      limit: Number(req.query.limit) || 50,
+    });
+    res.status(result.statusCode).json(result);
+  });
+
+  app.post("/api/v1/records", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    let tenantId = typeof req.body?.tenantId === "string" ? req.body.tenantId.trim() : "";
+    if (!tenantId) {
+      const ctx = await resolveTenantContextForUser({
+        userId: authUser.uid,
+        email: authUser.email,
+        isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+        preferredTenantId: verifyTenantCookieValue(req.cookies?.[TENANT_COOKIE_NAME], authUser.uid),
+      });
+      tenantId = ctx.activeTenant?.id || "";
+    }
+    const moduleName = typeof req.body?.module === "string" ? req.body.module : "general";
+    const logDate = typeof req.body?.logDate === "string" ? req.body.logDate : null;
+    const idempotencyKey =
+      typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey : null;
+    const payload =
+      req.body?.payload && typeof req.body.payload === "object" && !Array.isArray(req.body.payload)
+        ? req.body.payload
+        : {};
+    const result = await upsertTenantRecordRls({
+      userId: authUser.uid,
+      tenantId,
+      module: moduleName,
+      logDate,
+      idempotencyKey,
+      payload,
+    });
+    res.status(result.statusCode).json(result);
   });
 
   app.post("/api/neon/reset-user-data", async (req, res) => {

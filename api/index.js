@@ -3,7 +3,7 @@ import "dotenv/config";
 import express from "express";
 import cookieParser from "cookie-parser";
 import nodemailer from "nodemailer";
-import crypto3 from "node:crypto";
+import crypto4 from "node:crypto";
 import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -3975,7 +3975,535 @@ async function loadUserIkssMediaFromNeon(userId) {
   }
 }
 
+// server/neonTenant.ts
+import crypto3 from "node:crypto";
+import { neon as neon2 } from "@neondatabase/serverless";
+var UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var SAFE_USER_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+var SAFE_MODULE_PATTERN = /^[a-zA-Z0-9_-]{1,48}$/;
+var SAFE_IDEMPOTENCY_PATTERN = /^[a-zA-Z0-9_.:-]{4,128}$/;
+var ISO_DATE_PATTERN2 = /^\d{4}-\d{2}-\d{2}$/;
+var WRITE_ROLES = /* @__PURE__ */ new Set(["owner", "admin", "member"]);
+var tenantSchemaReadyForUrl = "";
+var tenantSchemaInFlight = null;
+var getNeonUrl = () => {
+  const raw = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.NEON_DATABASE_URL || "";
+  return raw.trim();
+};
+var getSql = () => {
+  const url = getNeonUrl();
+  if (!url) {
+    throw new Error("DATABASE_URL belum diatur di server.");
+  }
+  return neon2(url);
+};
+var normalizeEmail = (raw) => String(raw || "").trim().toLowerCase();
+var clampText = (raw, maxLen) => String(raw ?? "").trim().slice(0, maxLen);
+var slugifyTenant = (rawName, fallbackSeed) => {
+  const base = rawName.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36);
+  const seed = crypto3.createHash("sha256").update(fallbackSeed).digest("hex").slice(0, 10);
+  return base ? `${base}-${seed}` : `sppg-${seed}`;
+};
+var TENANT_SCHEMA_STATEMENTS = [
+  `CREATE EXTENSION IF NOT EXISTS pgcrypto`,
+  `CREATE TABLE IF NOT EXISTS tenants (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug text UNIQUE NOT NULL,
+    name text NOT NULL,
+    id_sppg text NOT NULL DEFAULT '',
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tenants_slug ON tenants (slug)`,
+  `CREATE TABLE IF NOT EXISTS users (
+    id text PRIMARY KEY,
+    email text NOT NULL DEFAULT '',
+    display_name text NOT NULL DEFAULT '',
+    role text NOT NULL DEFAULT 'USER' CHECK (role IN ('USER', 'ADMIN')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+  )`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login_at timestamptz`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS last_active_tenant_id uuid REFERENCES tenants(id) ON DELETE SET NULL`,
+  `CREATE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(TRIM(email)))`,
+  `CREATE INDEX IF NOT EXISTS idx_users_last_active_tenant ON users (last_active_tenant_id)`,
+  `CREATE TABLE IF NOT EXISTS tenant_members (
+    tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    user_id text NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    role text NOT NULL CHECK (role IN ('owner', 'admin', 'member', 'viewer')),
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (tenant_id, user_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_tenant_members_user_id ON tenant_members (user_id)`,
+  `CREATE TABLE IF NOT EXISTS operational_logs (
+    id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    tenant_id uuid NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    created_by text NOT NULL REFERENCES users(id),
+    module text NOT NULL DEFAULT 'general',
+    log_date date,
+    idempotency_key text,
+    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT uq_operational_logs_tenant_idempotency UNIQUE (tenant_id, idempotency_key)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_operational_logs_tenant ON operational_logs (tenant_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_operational_logs_tenant_module_date ON operational_logs (tenant_id, module, log_date DESC, updated_at DESC)`,
+  `ALTER TABLE operational_logs ENABLE ROW LEVEL SECURITY`,
+  `ALTER TABLE operational_logs FORCE ROW LEVEL SECURITY`,
+  `DROP POLICY IF EXISTS tenant_isolation_policy ON operational_logs`,
+  `CREATE POLICY tenant_isolation_policy ON operational_logs
+     USING (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)
+     WITH CHECK (tenant_id = NULLIF(current_setting('app.current_tenant_id', true), '')::uuid)`
+];
+async function ensureTenantSchemaReady() {
+  if (!isNeonConfigured()) return false;
+  const url = getNeonUrl();
+  if (tenantSchemaReadyForUrl === url) return true;
+  if (tenantSchemaInFlight) return tenantSchemaInFlight;
+  tenantSchemaInFlight = (async () => {
+    try {
+      const sql = getSql();
+      for (const stmt of TENANT_SCHEMA_STATEMENTS) {
+        await sql.query(stmt);
+      }
+      tenantSchemaReadyForUrl = url;
+      return true;
+    } catch (err) {
+      console.error(
+        "[NeonTenant] Schema bootstrap warning:",
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
+    } finally {
+      tenantSchemaInFlight = null;
+    }
+  })();
+  return tenantSchemaInFlight;
+}
+var mapTenantRow = (r) => ({
+  id: String(r.id),
+  slug: String(r.slug || ""),
+  name: String(r.name || "SPPG"),
+  idSppg: String(r.id_sppg || ""),
+  role: ["owner", "admin", "member", "viewer"].includes(String(r.role)) ? String(r.role) : "member",
+  createdAt: String(r.created_at || (/* @__PURE__ */ new Date()).toISOString())
+});
+async function getTenantMemberRole(userId, tenantId) {
+  if (!isNeonConfigured() || !SAFE_USER_ID_PATTERN.test(userId) || !UUID_PATTERN.test(tenantId)) {
+    return null;
+  }
+  const sql = getSql();
+  const rows = await sql.query(
+    `SELECT role FROM tenant_members WHERE user_id = $1 AND tenant_id = $2 LIMIT 1`,
+    [userId, tenantId]
+  );
+  const raw = rows[0]?.role;
+  if (!raw) return null;
+  return ["owner", "admin", "member", "viewer"].includes(raw) ? raw : null;
+}
+async function ensureUserRow(params) {
+  const sql = getSql();
+  const cleanEmail = normalizeEmail(params.email);
+  const cleanName = clampText(params.displayName, 160);
+  const roleVal = params.isAdmin ? "ADMIN" : "USER";
+  const rows = await sql.query(
+    `INSERT INTO users (id, email, display_name, role, last_login_at, updated_at)
+     VALUES ($1, $2, $3, $4, now(), now())
+     ON CONFLICT (id) DO UPDATE SET
+       email = CASE WHEN EXCLUDED.email <> '' THEN EXCLUDED.email ELSE users.email END,
+       display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE users.display_name END,
+       role = CASE WHEN EXCLUDED.role = 'ADMIN' THEN 'ADMIN' ELSE users.role END,
+       last_login_at = now(),
+       updated_at = now()
+     RETURNING last_active_tenant_id`,
+    [params.userId, cleanEmail, cleanName, roleVal]
+  );
+  return {
+    lastActiveTenantId: rows[0]?.last_active_tenant_id ? String(rows[0].last_active_tenant_id) : null
+  };
+}
+async function resolveTenantContextForUser(params) {
+  const cleanEmail = normalizeEmail(params.email);
+  if (!isNeonConfigured()) {
+    return {
+      ok: false,
+      neonConfigured: false,
+      userId: params.userId,
+      email: cleanEmail,
+      activeTenant: null,
+      tenants: [],
+      error: "DATABASE_URL belum diatur di server."
+    };
+  }
+  if (!SAFE_USER_ID_PATTERN.test(params.userId)) {
+    return {
+      ok: false,
+      neonConfigured: true,
+      userId: params.userId,
+      email: cleanEmail,
+      activeTenant: null,
+      tenants: [],
+      error: "Identitas pengguna tidak valid."
+    };
+  }
+  try {
+    const ready = await ensureTenantSchemaReady();
+    if (!ready) {
+      return {
+        ok: false,
+        neonConfigured: true,
+        userId: params.userId,
+        email: cleanEmail,
+        activeTenant: null,
+        tenants: [],
+        error: "Gagal menyiapkan tabel multi-tenant di Neon."
+      };
+    }
+    const sql = getSql();
+    const userState = await ensureUserRow({
+      userId: params.userId,
+      email: cleanEmail,
+      displayName: params.displayName,
+      isAdmin: params.isAdmin
+    });
+    let sppgNameHint = clampText(params.namaSPPG, 160);
+    let sppgIdHint = clampText(params.idSPPG, 64);
+    if (!sppgNameHint) {
+      try {
+        const sppgRows = await sql.query(
+          `SELECT nama_lembaga, id_sppg FROM sppg_profiles WHERE user_id = $1 ORDER BY updated_at DESC LIMIT 1`,
+          [params.userId]
+        );
+        if (sppgRows[0]) {
+          sppgNameHint = clampText(sppgRows[0].nama_lembaga, 160);
+          sppgIdHint = sppgIdHint || clampText(sppgRows[0].id_sppg, 64);
+        }
+      } catch {
+      }
+    }
+    let memberRows = await sql.query(
+      `SELECT t.id, t.slug, t.name, t.id_sppg, tm.role, t.created_at
+       FROM tenant_members tm
+       INNER JOIN tenants t ON t.id = tm.tenant_id
+       WHERE tm.user_id = $1
+       ORDER BY t.created_at ASC`,
+      [params.userId]
+    );
+    let autoCreated = false;
+    if (memberRows.length === 0) {
+      const emailPrefix = cleanEmail.split("@")[0] || "sppg";
+      const defaultName = sppgNameHint || `SPPG ${emailPrefix.toUpperCase().slice(0, 24)}`;
+      const slug = slugifyTenant(sppgNameHint || emailPrefix, params.userId);
+      const inserted = await sql.query(
+        `INSERT INTO tenants (slug, name, id_sppg)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (slug) DO NOTHING
+         RETURNING id, slug, name, id_sppg, created_at`,
+        [slug, defaultName, sppgIdHint]
+      );
+      let tRow = inserted[0];
+      if (!tRow?.id) {
+        const existingMemberRows = await sql.query(
+          `SELECT t.id, t.slug, t.name, t.id_sppg, t.created_at
+           FROM tenants t
+           INNER JOIN tenant_members tm ON tm.tenant_id = t.id
+           WHERE t.slug = $1 AND tm.user_id = $2
+           LIMIT 1`,
+          [slug, params.userId]
+        );
+        tRow = existingMemberRows[0];
+      }
+      if (tRow?.id) {
+        await sql.query(
+          `INSERT INTO tenant_members (tenant_id, user_id, role)
+           VALUES ($1, $2, 'owner')
+           ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+          [tRow.id, params.userId]
+        );
+        await sql.query(
+          `UPDATE users SET last_active_tenant_id = $1, updated_at = now() WHERE id = $2`,
+          [tRow.id, params.userId]
+        );
+        memberRows = [{ ...tRow, role: "owner" }];
+        autoCreated = inserted.length > 0;
+      }
+    }
+    const tenants = memberRows.map(mapTenantRow);
+    let activeTenant = null;
+    if (params.preferredTenantId && UUID_PATTERN.test(params.preferredTenantId)) {
+      activeTenant = tenants.find((t) => t.id === params.preferredTenantId) || null;
+    }
+    if (!activeTenant && userState.lastActiveTenantId) {
+      activeTenant = tenants.find((t) => t.id === userState.lastActiveTenantId) || null;
+    }
+    if (!activeTenant && tenants.length > 0) {
+      activeTenant = tenants[0];
+      await sql.query(
+        `UPDATE users SET last_active_tenant_id = $1, updated_at = now() WHERE id = $2`,
+        [activeTenant.id, params.userId]
+      );
+    }
+    if (activeTenant && sppgNameHint && tenants.length === 1 && activeTenant.name !== sppgNameHint && activeTenant.name.startsWith("SPPG ")) {
+      try {
+        await sql.query(
+          `UPDATE tenants SET name = $1, id_sppg = CASE WHEN $2 <> '' THEN $2 ELSE id_sppg END, updated_at = now() WHERE id = $3`,
+          [sppgNameHint, sppgIdHint, activeTenant.id]
+        );
+        activeTenant = {
+          ...activeTenant,
+          name: sppgNameHint,
+          idSppg: sppgIdHint || activeTenant.idSppg
+        };
+        tenants[0] = activeTenant;
+      } catch {
+      }
+    }
+    return {
+      ok: true,
+      neonConfigured: true,
+      userId: params.userId,
+      email: cleanEmail,
+      activeTenant,
+      tenants,
+      autoCreated
+    };
+  } catch (err) {
+    console.error(
+      "[NeonTenant] resolveTenantContext failed:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      ok: false,
+      neonConfigured: true,
+      userId: params.userId,
+      email: cleanEmail,
+      activeTenant: null,
+      tenants: [],
+      error: "Gagal memuat konteks tenant dari Neon PostgreSQL."
+    };
+  }
+}
+async function selectActiveTenantForUser(params) {
+  if (!isNeonConfigured()) {
+    return { ok: false, statusCode: 503, error: "DATABASE_URL belum diatur di server." };
+  }
+  if (!SAFE_USER_ID_PATTERN.test(params.userId) || !UUID_PATTERN.test(params.tenantId)) {
+    return { ok: false, statusCode: 400, error: "ID tenant atau pengguna tidak valid." };
+  }
+  await ensureTenantSchemaReady();
+  const sql = getSql();
+  const rows = await sql.query(
+    `SELECT t.id, t.slug, t.name, t.id_sppg, tm.role, t.created_at
+     FROM tenant_members tm
+     INNER JOIN tenants t ON t.id = tm.tenant_id
+     WHERE tm.user_id = $1 AND tm.tenant_id = $2
+     LIMIT 1`,
+    [params.userId, params.tenantId]
+  );
+  if (!rows[0]) {
+    return { ok: false, statusCode: 403, error: "Anda tidak memiliki akses ke tenant tersebut." };
+  }
+  await sql.query(
+    `UPDATE users SET last_active_tenant_id = $1, updated_at = now() WHERE id = $2`,
+    [params.tenantId, params.userId]
+  );
+  return { ok: true, statusCode: 200, activeTenant: mapTenantRow(rows[0]) };
+}
+async function createTenantForUser(params) {
+  if (!isNeonConfigured()) {
+    return { ok: false, statusCode: 503, error: "DATABASE_URL belum diatur di server." };
+  }
+  const cleanName = clampText(params.name, 120);
+  if (cleanName.length < 2) {
+    return { ok: false, statusCode: 400, error: "Nama unit/SPPG minimal 2 karakter." };
+  }
+  if (!SAFE_USER_ID_PATTERN.test(params.userId)) {
+    return { ok: false, statusCode: 400, error: "Identitas pengguna tidak valid." };
+  }
+  await ensureTenantSchemaReady();
+  await ensureUserRow({
+    userId: params.userId,
+    email: normalizeEmail(params.email),
+    displayName: params.displayName,
+    isAdmin: params.isAdmin
+  });
+  const sql = getSql();
+  const uniqueSeed = `${params.userId.slice(0, 4)}${Date.now().toString(36).slice(-4)}`;
+  const slug = slugifyTenant(cleanName, uniqueSeed);
+  const idSppg = clampText(params.idSppg, 64);
+  const inserted = await sql.query(
+    `INSERT INTO tenants (slug, name, id_sppg)
+     VALUES ($1, $2, $3)
+     RETURNING id, slug, name, id_sppg, created_at`,
+    [slug, cleanName, idSppg]
+  );
+  const created = inserted[0];
+  if (!created?.id) {
+    return { ok: false, statusCode: 500, error: "Gagal membuat tenant baru." };
+  }
+  await sql.query(
+    `INSERT INTO tenant_members (tenant_id, user_id, role)
+     VALUES ($1, $2, 'owner')`,
+    [created.id, params.userId]
+  );
+  await sql.query(
+    `UPDATE users SET last_active_tenant_id = $1, updated_at = now() WHERE id = $2`,
+    [created.id, params.userId]
+  );
+  return {
+    ok: true,
+    statusCode: 201,
+    tenant: mapTenantRow({ ...created, role: "owner" })
+  };
+}
+async function listTenantRecordsRls(params) {
+  if (!isNeonConfigured()) {
+    return { ok: false, statusCode: 503, records: [], error: "DATABASE_URL belum diatur." };
+  }
+  if (!UUID_PATTERN.test(params.tenantId) || !SAFE_USER_ID_PATTERN.test(params.userId)) {
+    return { ok: false, statusCode: 400, records: [], error: "Parameter tenant tidak valid." };
+  }
+  await ensureTenantSchemaReady();
+  const role = await getTenantMemberRole(params.userId, params.tenantId);
+  if (!role) {
+    return {
+      ok: false,
+      statusCode: 403,
+      records: [],
+      error: "Akses ditolak: Anda bukan anggota tenant ini."
+    };
+  }
+  const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(params.limit) || 50)));
+  const cleanModule = params.module && SAFE_MODULE_PATTERN.test(params.module) ? params.module : null;
+  const cleanDate = params.logDate && ISO_DATE_PATTERN2.test(params.logDate) ? params.logDate : null;
+  const sql = getSql();
+  const results = await sql.transaction([
+    sql.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [params.tenantId]),
+    sql.query(
+      `SELECT id, tenant_id, created_by, module, log_date, idempotency_key, payload, created_at, updated_at
+       FROM operational_logs
+       WHERE ($1::text IS NULL OR module = $1)
+         AND ($2::date IS NULL OR log_date = $2::date)
+       ORDER BY updated_at DESC
+       LIMIT $3`,
+      [cleanModule, cleanDate, safeLimit]
+    )
+  ]);
+  const rows = results[1] || [];
+  return {
+    ok: true,
+    statusCode: 200,
+    records: rows.map((r) => ({
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      createdBy: String(r.created_by),
+      module: String(r.module || "general"),
+      logDate: r.log_date ? String(r.log_date).slice(0, 10) : null,
+      idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
+      payload: r.payload && typeof r.payload === "object" ? r.payload : {},
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    }))
+  };
+}
+async function upsertTenantRecordRls(params) {
+  if (!isNeonConfigured()) {
+    return { ok: false, statusCode: 503, error: "DATABASE_URL belum diatur." };
+  }
+  if (!UUID_PATTERN.test(params.tenantId) || !SAFE_USER_ID_PATTERN.test(params.userId)) {
+    return { ok: false, statusCode: 400, error: "Parameter tenant tidak valid." };
+  }
+  const cleanModule = SAFE_MODULE_PATTERN.test(params.module) ? params.module : "general";
+  const cleanDate = params.logDate && ISO_DATE_PATTERN2.test(params.logDate) ? params.logDate : null;
+  const cleanIdem = params.idempotencyKey && SAFE_IDEMPOTENCY_PATTERN.test(params.idempotencyKey) ? params.idempotencyKey : null;
+  let payloadStr = "{}";
+  try {
+    payloadStr = JSON.stringify(params.payload ?? {});
+    if (Buffer.byteLength(payloadStr, "utf8") > 25e4) {
+      return { ok: false, statusCode: 413, error: "Ukuran payload melebihi batas 250 KB." };
+    }
+  } catch {
+    return { ok: false, statusCode: 400, error: "Payload JSON tidak valid." };
+  }
+  await ensureTenantSchemaReady();
+  const role = await getTenantMemberRole(params.userId, params.tenantId);
+  if (!role) {
+    return { ok: false, statusCode: 403, error: "Akses ditolak: Anda bukan anggota tenant ini." };
+  }
+  if (!WRITE_ROLES.has(role)) {
+    return {
+      ok: false,
+      statusCode: 403,
+      error: "Peran 'viewer' hanya memiliki akses baca pada tenant ini."
+    };
+  }
+  const sql = getSql();
+  const results = await sql.transaction([
+    sql.query(`SELECT set_config('app.current_tenant_id', $1, true)`, [params.tenantId]),
+    cleanIdem ? sql.query(
+      `INSERT INTO operational_logs (tenant_id, created_by, module, log_date, idempotency_key, payload, updated_at)
+           VALUES ($1, $2, $3, $4::date, $5, $6::jsonb, now())
+           ON CONFLICT (tenant_id, idempotency_key) DO UPDATE SET
+             module = EXCLUDED.module,
+             log_date = EXCLUDED.log_date,
+             payload = EXCLUDED.payload,
+             updated_at = now()
+           RETURNING id, tenant_id, created_by, module, log_date, idempotency_key, payload, created_at, updated_at`,
+      [params.tenantId, params.userId, cleanModule, cleanDate, cleanIdem, payloadStr]
+    ) : sql.query(
+      `INSERT INTO operational_logs (tenant_id, created_by, module, log_date, payload, updated_at)
+           VALUES ($1, $2, $3, $4::date, $5::jsonb, now())
+           RETURNING id, tenant_id, created_by, module, log_date, idempotency_key, payload, created_at, updated_at`,
+      [params.tenantId, params.userId, cleanModule, cleanDate, payloadStr]
+    )
+  ]);
+  const rows = results[1] || [];
+  const r = rows[0];
+  if (!r) {
+    return { ok: false, statusCode: 500, error: "Gagal menyimpan log operasional." };
+  }
+  return {
+    ok: true,
+    statusCode: 200,
+    record: {
+      id: String(r.id),
+      tenantId: String(r.tenant_id),
+      createdBy: String(r.created_by),
+      module: String(r.module || cleanModule),
+      logDate: r.log_date ? String(r.log_date).slice(0, 10) : null,
+      idempotencyKey: r.idempotency_key ? String(r.idempotency_key) : null,
+      payload: r.payload && typeof r.payload === "object" ? r.payload : {},
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at)
+    }
+  };
+}
+
 // server.ts
+var TENANT_COOKIE_NAME = "sisper_active_tenant";
+var TENANT_COOKIE_SECRET = process.env.TENANT_COOKIE_SECRET || crypto4.randomBytes(32).toString("hex");
+var signTenantCookieValue = (userId, tenantId) => {
+  const payload = `${userId}.${tenantId}`;
+  const sig = crypto4.createHmac("sha256", TENANT_COOKIE_SECRET).update(payload).digest("hex").slice(0, 32);
+  return `${tenantId}.${sig}`;
+};
+var verifyTenantCookieValue = (raw, userId) => {
+  const str = String(raw || "").trim();
+  const parts = str.split(".");
+  if (parts.length !== 2) return null;
+  const [tenantId, sig] = parts;
+  if (!tenantId || !sig || sig.length !== 32) return null;
+  const expected = crypto4.createHmac("sha256", TENANT_COOKIE_SECRET).update(`${userId}.${tenantId}`).digest("hex").slice(0, 32);
+  try {
+    const a = Buffer.from(sig, "utf8");
+    const b = Buffer.from(expected, "utf8");
+    if (a.length !== b.length || !crypto4.timingSafeEqual(a, b)) return null;
+    return tenantId;
+  } catch {
+    return null;
+  }
+};
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path.dirname(__filename);
 var readCliFlag = (flag) => {
@@ -4006,7 +4534,7 @@ var OTP_MAX_ATTEMPTS = 5;
 var OTP_HMAC_SECRET = process.env.OTP_SECRET || process.env.SMTP_PASS || process.env.RESEND_API_KEY || "sispermbg_gizisync_otp_signing_secret_v1";
 var otpChallenges = /* @__PURE__ */ new Map();
 var usedNonces = /* @__PURE__ */ new Set();
-var normalizeEmail = (email) => {
+var normalizeEmail2 = (email) => {
   if (typeof email !== "string") return "";
   return email.trim().toLowerCase();
 };
@@ -4014,11 +4542,11 @@ var isValidEmail = (email) => {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && email.length <= 256;
 };
 var hashOtpCode = (email, code, nonce) => {
-  return crypto3.createHmac("sha256", OTP_HMAC_SECRET).update(`${email}|${code}|${nonce}`).digest("hex");
+  return crypto4.createHmac("sha256", OTP_HMAC_SECRET).update(`${email}|${code}|${nonce}`).digest("hex");
 };
 var signVerificationToken = (payload) => {
   const encodedPayload = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
-  const signature = crypto3.createHmac("sha256", OTP_HMAC_SECRET).update(encodedPayload).digest("base64url");
+  const signature = crypto4.createHmac("sha256", OTP_HMAC_SECRET).update(encodedPayload).digest("base64url");
   return `${encodedPayload}.${signature}`;
 };
 var verifyAndDecodeToken = (token) => {
@@ -4026,10 +4554,10 @@ var verifyAndDecodeToken = (token) => {
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [encodedPayload, signature] = parts;
-  const expectedSig = crypto3.createHmac("sha256", OTP_HMAC_SECRET).update(encodedPayload).digest("base64url");
+  const expectedSig = crypto4.createHmac("sha256", OTP_HMAC_SECRET).update(encodedPayload).digest("base64url");
   const sigBuf = Buffer.from(signature, "utf8");
   const expectedBuf = Buffer.from(expectedSig, "utf8");
-  if (sigBuf.length !== expectedBuf.length || !crypto3.timingSafeEqual(sigBuf, expectedBuf)) {
+  if (sigBuf.length !== expectedBuf.length || !crypto4.timingSafeEqual(sigBuf, expectedBuf)) {
     return null;
   }
   try {
@@ -4249,11 +4777,11 @@ var schedulePersistAuditLogs = () => {
   }, 350);
 };
 var resolveVerifiedActorInfo = (verified) => {
-  const email = normalizeEmail(verified.email);
+  const email = normalizeEmail2(verified.email);
   let matchedUser = verified.uid ? realtimeUsers.get(verified.uid) || null : null;
   if (!matchedUser && email) {
     for (const u of realtimeUsers.values()) {
-      if (normalizeEmail(u?.email) === email) {
+      if (normalizeEmail2(u?.email) === email) {
         matchedUser = u;
         break;
       }
@@ -4275,16 +4803,16 @@ var recordServerAuditLog = (input) => {
     after: clampField(String(c.after ?? "\u2014"), 240) || "\u2014"
   })) : [];
   const entry = {
-    id: `audit_${Date.now()}_${crypto3.randomBytes(4).toString("hex")}`,
+    id: `audit_${Date.now()}_${crypto4.randomBytes(4).toString("hex")}`,
     timestamp: nowIso,
     category: VALID_AUDIT_CATEGORIES.has(input.category) ? input.category : "kuota_kontrol",
     actionLabel: clampField(input.actionLabel, 140) || "Perubahan Akses",
     actorUid: clampField(input.actorUid, 128) || "system",
     actorName: clampField(input.actorName, 160) || "Admin SISPERMBG",
-    actorEmail: normalizeEmail(input.actorEmail) || "sistem@sispermbg.local",
+    actorEmail: normalizeEmail2(input.actorEmail) || "sistem@sispermbg.local",
     actorRole: input.actorRole === "MAIN_ADMIN" || input.actorRole === "ADMIN" ? input.actorRole : "SYSTEM",
     targetUid: clampField(input.targetUid || "", 128),
-    targetEmail: normalizeEmail(input.targetEmail || "") || "-",
+    targetEmail: normalizeEmail2(input.targetEmail || "") || "-",
     targetName: clampField(input.targetName || "", 160) || "-",
     targetSppg: clampField(input.targetSppg || "", 160) || "-",
     summary: clampField(input.summary, 420) || "Perubahan status akses pengguna",
@@ -4299,13 +4827,13 @@ var recordServerAuditLog = (input) => {
   return entry;
 };
 var resolveAccessRequestNotification = (uid, email) => {
-  const cleanEmail = normalizeEmail(email);
+  const cleanEmail = normalizeEmail2(email);
   const cleanUid = clampField(uid, 128);
   if (!cleanEmail && !cleanUid) return;
   let removed = false;
   for (let i = recentAccessRequests.length - 1; i >= 0; i--) {
     const item = recentAccessRequests[i];
-    if (cleanEmail && normalizeEmail(item.email) === cleanEmail || cleanUid && item.uid === cleanUid) {
+    if (cleanEmail && normalizeEmail2(item.email) === cleanEmail || cleanUid && item.uid === cleanUid) {
       recentAccessRequests.splice(i, 1);
       removed = true;
     }
@@ -4345,9 +4873,9 @@ var getFirebaseWebApiKey = () => {
 var hashPartitionPayload = (data) => {
   try {
     const serialized = JSON.stringify(data ?? null);
-    return crypto3.createHash("sha256").update(serialized).digest("hex");
+    return crypto4.createHash("sha256").update(serialized).digest("hex");
   } catch {
-    return crypto3.createHash("sha256").update("null").digest("hex");
+    return crypto4.createHash("sha256").update("null").digest("hex");
   }
 };
 var sanitizePartitionRelativePath = (rawPath, fallbackId, panel, kind, dateKey) => {
@@ -4737,7 +5265,7 @@ var githubReposCache = /* @__PURE__ */ new Map();
 var fetchAccessibleGithubRepos = async (token, forceRefresh = false) => {
   const cleanToken = String(token || "").trim();
   if (!cleanToken) return [];
-  const tokenKey = crypto3.createHash("sha256").update(cleanToken).digest("hex").slice(0, 16);
+  const tokenKey = crypto4.createHash("sha256").update(cleanToken).digest("hex").slice(0, 16);
   const now = Date.now();
   const cached = githubReposCache.get(tokenKey);
   if (!forceRefresh && cached && cached.expiresAt > now) {
@@ -5633,7 +6161,7 @@ var getFirebaseProjectConfig = () => {
   return { projectId, databaseId };
 };
 var isProtectedMainAdminEmail = (email) => {
-  const cleanEmail = normalizeEmail(email);
+  const cleanEmail = normalizeEmail2(email);
   return Boolean(cleanEmail && MAIN_ADMIN_EMAILS.has(cleanEmail));
 };
 var fetchAuthoritativeUserDocFromFirestore = async (uid, idToken) => {
@@ -5667,7 +6195,7 @@ var fetchAuthoritativeUserDocFromFirestore = async (uid, idToken) => {
     };
     return {
       uid,
-      email: normalizeEmail(getStr("email") || ""),
+      email: normalizeEmail2(getStr("email") || ""),
       peran: getStr("peran"),
       statusPersetujuan: getStr("statusPersetujuan"),
       mulaiPada: getStr("mulaiPada"),
@@ -5698,7 +6226,7 @@ var invalidateAdminVerificationCacheForUid = (uid) => {
 var verifyFirebaseIdTokenString = async (rawToken) => {
   const idToken = String(rawToken || "").trim();
   if (!idToken || idToken.length < 40 || idToken.length > 8192) return null;
-  const tokenHash = crypto3.createHash("sha256").update(idToken).digest("hex");
+  const tokenHash = crypto4.createHash("sha256").update(idToken).digest("hex");
   const now = Date.now();
   const cached = verifiedTokenCache.get(tokenHash);
   if (cached && cached.expiresAt > now) {
@@ -5732,7 +6260,7 @@ var verifyFirebaseIdTokenString = async (rawToken) => {
     const json = await res.json().catch(() => null);
     const fbUser = Array.isArray(json?.users) ? json.users[0] : null;
     const uid = typeof fbUser?.localId === "string" ? fbUser.localId.trim() : "";
-    const email = normalizeEmail(fbUser?.email || "");
+    const email = normalizeEmail2(fbUser?.email || "");
     const hasGoogleProvider = Array.isArray(fbUser?.providerUserInfo) ? fbUser.providerUserInfo.some((p) => p?.providerId === "google.com") : false;
     const emailVerified = Boolean(fbUser?.emailVerified || hasGoogleProvider);
     if (!uid) return null;
@@ -5776,7 +6304,7 @@ var applyResetFloorToRealtimeHub = (resetIso, forceAll) => {
   const updatedUsers = [];
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   for (const [k, u] of realtimeUsers.entries()) {
-    const email = normalizeEmail(u?.email);
+    const email = normalizeEmail2(u?.email);
     if (!email || isProtectedMainAdminEmail(email)) continue;
     const status = String(u?.statusPersetujuan || "menunggu").toLowerCase();
     if (status === "diblokir") continue;
@@ -5798,7 +6326,7 @@ var applyResetFloorToRealtimeHub = (resetIso, forceAll) => {
     updatedUsers.push(nextUser);
   }
   for (const [devId, dev] of realtimeDevices.entries()) {
-    const devEmail = normalizeEmail(dev?.userEmail);
+    const devEmail = normalizeEmail2(dev?.userEmail);
     if (!devEmail || isProtectedMainAdminEmail(devEmail)) continue;
     if (String(dev?.statusPersetujuan || "").toLowerCase() === "diblokir") continue;
     realtimeDevices.set(devId, {
@@ -5846,7 +6374,7 @@ var loadRealtimeCacheFromDisk = () => {
       }
       if (Array.isArray(parsed?.cachedSheetUsers)) {
         parsed.cachedSheetUsers.forEach((su) => {
-          const em = normalizeEmail(su?.email);
+          const em = normalizeEmail2(su?.email);
           if (em && isValidEmail(em)) {
             cachedSheetUsers.set(em, { ...su, email: em });
           }
@@ -5855,7 +6383,7 @@ var loadRealtimeCacheFromDisk = () => {
       if (Array.isArray(parsed?.deletedAccountTombstones)) {
         parsed.deletedAccountTombstones.forEach((entry) => {
           if (Array.isArray(entry) && typeof entry[0] === "string" && typeof entry[1] === "number") {
-            const em = normalizeEmail(entry[0]);
+            const em = normalizeEmail2(entry[0]);
             if (em && Number.isFinite(entry[1])) {
               deletedAccountTombstones.set(em, entry[1]);
             }
@@ -5921,12 +6449,12 @@ var collectAllKnownHubUsers = () => {
   for (const u of realtimeUsers.values()) {
     const clean = stripRealtimeUserSecrets(u);
     if (!clean) continue;
-    const em = normalizeEmail(clean.email);
+    const em = normalizeEmail2(clean.email);
     if (!isValidEmail(em) || em === "demo@sispermbg.id") continue;
     byEmail.set(em, { ...clean, email: em });
   }
   for (const su of cachedSheetUsers.values()) {
-    const em = normalizeEmail(su?.email);
+    const em = normalizeEmail2(su?.email);
     if (!isValidEmail(em) || em === "demo@sispermbg.id" || byEmail.has(em)) continue;
     const sheetActivityMs = Math.max(
       parseEpochMs(su.loginTerakhir),
@@ -5961,7 +6489,7 @@ var collectAllKnownHubUsers = () => {
   }
   for (const b of userWorkspaceBackups.values()) {
     const wsProfile = b?.workspace && typeof b.workspace === "object" ? b.workspace.profile : null;
-    const em = normalizeEmail(b?.email || b?.workspace?.email || wsProfile?.email);
+    const em = normalizeEmail2(b?.email || b?.workspace?.email || wsProfile?.email);
     if (!isValidEmail(em) || em === "demo@sispermbg.id") continue;
     const backupIso = b?.updatedAtIso || nowIso;
     const backupMs = Number(b?.updatedAtMs) || parseEpochMs(backupIso);
@@ -6002,7 +6530,7 @@ var collectAllKnownHubUsers = () => {
     });
   }
   for (const dev of realtimeDevices.values()) {
-    const em = normalizeEmail(dev?.userEmail);
+    const em = normalizeEmail2(dev?.userEmail);
     if (!isValidEmail(em) || em === "demo@sispermbg.id" || byEmail.has(em)) continue;
     const seenIso = clampField(dev?.lastSeenAt, 64) || nowIso;
     const seenMs = parseEpochMs(seenIso);
@@ -6048,7 +6576,7 @@ data: ${JSON.stringify(safePayload)}
 `;
   const payloadObj = safePayload && typeof safePayload === "object" ? safePayload : null;
   const targetUid = payloadObj ? clampField(payloadObj.uid, 128) : "";
-  const targetEmail = payloadObj ? normalizeEmail(payloadObj.email) : "";
+  const targetEmail = payloadObj ? normalizeEmail2(payloadObj.email) : "";
   const removedList = Array.isArray(payloadObj?.removedUids) ? payloadObj.removedUids : [];
   for (const client of sseClients) {
     try {
@@ -6088,14 +6616,14 @@ var clampField = (val, maxLen) => {
   return val.trim().slice(0, maxLen);
 };
 var sanitizeRealtimeUser = (raw, callerIsAdmin = false, callerIsMainAdmin = false, authoritativeFsDoc) => {
-  const email = normalizeEmail(raw.email);
+  const email = normalizeEmail2(raw.email);
   const uid = clampField(raw.uid || raw.id || (email ? `custom_user_${email.replace(/[^a-z0-9_-]/g, "_")}` : ""), 128);
   if (!uid || !email) return null;
   const nowIso = (/* @__PURE__ */ new Date()).toISOString();
   let prev = realtimeUsers.get(uid) || {};
   if (!realtimeUsers.has(uid)) {
     for (const existingUser of realtimeUsers.values()) {
-      if (normalizeEmail(existingUser.email) === email) {
+      if (normalizeEmail2(existingUser.email) === email) {
         prev = existingUser;
         break;
       }
@@ -6236,7 +6764,7 @@ var sanitizeRealtimeDevice = (raw, observedIp) => {
     userAgent: clampField(raw.userAgent ?? prev.userAgent ?? "", 320),
     sessionState,
     userUid: raw.userUid === null ? null : clampField(raw.userUid ?? prev.userUid ?? "", 128) || null,
-    userEmail: raw.userEmail === null ? null : normalizeEmail(raw.userEmail ?? prev.userEmail ?? "") || null,
+    userEmail: raw.userEmail === null ? null : normalizeEmail2(raw.userEmail ?? prev.userEmail ?? "") || null,
     userName: raw.userName === null ? null : clampField(raw.userName ?? prev.userName ?? "", 160) || null,
     namaSPPG: raw.namaSPPG === null ? null : clampField(raw.namaSPPG ?? prev.namaSPPG ?? "", 160) || null,
     peran: raw.peran === null ? null : clampField(raw.peran ?? prev.peran ?? "", 32) || null,
@@ -6347,7 +6875,7 @@ async function createApp(options) {
         }
       } catch {
       }
-      const sessionId = crypto3.randomBytes(32).toString("hex");
+      const sessionId = crypto4.randomBytes(32).toString("hex");
       saveGithubSession(sessionId, tokenData.access_token, login);
       res.cookie(SESSION_COOKIE_NAME, sessionId, {
         ...BASE_OAUTH_COOKIE_OPTIONS,
@@ -6422,7 +6950,7 @@ async function createApp(options) {
     };
     sseClients.add(clientEntry);
     const visibleUsers = verified.isAdmin ? collectAllKnownHubUsers() : Array.from(realtimeUsers.values()).filter(
-      (u) => u?.uid === verified.uid || verified.email && normalizeEmail(u?.email) === verified.email
+      (u) => u?.uid === verified.uid || verified.email && normalizeEmail2(u?.email) === verified.email
     ).map((u) => stripRealtimeUserSecrets(u));
     const initialSnapshot = {
       users: visibleUsers,
@@ -6480,7 +7008,7 @@ data: ${JSON.stringify(initialSnapshot)}
       return;
     }
     res.setHeader("Cache-Control", "no-store");
-    const reqEmail = normalizeEmail(req.query.email);
+    const reqEmail = normalizeEmail2(req.query.email);
     const reqUid = clampField(req.query.uid, 128);
     if (!verified.isAdmin && (reqUid && reqUid !== verified.uid || reqEmail && verified.email && reqEmail !== verified.email)) {
       res.status(403).json({ ok: false, error: "Akses profil pengguna lain ditolak." });
@@ -6494,7 +7022,7 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     if (!found && email) {
       for (const u of realtimeUsers.values()) {
-        if (normalizeEmail(u.email) === email) {
+        if (normalizeEmail2(u.email) === email) {
           found = u;
           break;
         }
@@ -6514,7 +7042,7 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     const body = parseJsonBodySafe(req.body);
     const requestedUid = clampField(body.uid || body.id, 128);
-    const requestedEmail = normalizeEmail(body.email);
+    const requestedEmail = normalizeEmail2(body.email);
     if (!verified.isAdmin) {
       if (requestedUid && requestedUid !== verified.uid || requestedEmail && verified.email && requestedEmail !== verified.email) {
         res.status(403).json({ ok: false, error: "Tidak diizinkan menyinkronkan profil pengguna lain." });
@@ -6527,12 +7055,12 @@ data: ${JSON.stringify(initialSnapshot)}
       id: verified.uid,
       email: verified.email || requestedEmail
     };
-    const lookupEmail = normalizeEmail(effectiveBody.email || requestedEmail);
+    const lookupEmail = normalizeEmail2(effectiveBody.email || requestedEmail);
     const lookupUid = clampField(effectiveBody.uid || effectiveBody.id || "", 128);
     let prevBeforeSync = lookupUid ? realtimeUsers.get(lookupUid) || null : null;
     if (!prevBeforeSync && lookupEmail) {
       for (const existingVal of realtimeUsers.values()) {
-        if (normalizeEmail(existingVal.email) === lookupEmail) {
+        if (normalizeEmail2(existingVal.email) === lookupEmail) {
           prevBeforeSync = existingVal;
           break;
         }
@@ -6556,10 +7084,10 @@ data: ${JSON.stringify(initialSnapshot)}
       return;
     }
     invalidateAdminVerificationCacheForUid(sanitized.uid);
-    const targetEmail = normalizeEmail(sanitized.email);
+    const targetEmail = normalizeEmail2(sanitized.email);
     const isRealFirebaseUid = !sanitized.uid.startsWith("custom_user_") && !sanitized.uid.startsWith("sheet_user_");
     for (const [existingKey, existingVal] of realtimeUsers.entries()) {
-      if (existingKey !== sanitized.uid && normalizeEmail(existingVal.email) === targetEmail) {
+      if (existingKey !== sanitized.uid && normalizeEmail2(existingVal.email) === targetEmail) {
         if (isRealFirebaseUid || existingKey.startsWith("custom_user_") || existingKey.startsWith("sheet_user_")) {
           realtimeUsers.delete(existingKey);
         }
@@ -6571,7 +7099,7 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     const updatedLinkedDevices = [];
     for (const [devId, dev] of realtimeDevices.entries()) {
-      const devEm = normalizeEmail(dev?.userEmail);
+      const devEm = normalizeEmail2(dev?.userEmail);
       if (targetEmail && devEm === targetEmail || sanitized.uid && dev?.userUid === sanitized.uid) {
         const nextDev = {
           ...dev,
@@ -6727,7 +7255,7 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     const body = parseJsonBodySafe(req.body);
     const uid = clampField(body.uid, 128);
-    const email = normalizeEmail(body.email);
+    const email = normalizeEmail2(body.email);
     if (email && isProtectedMainAdminEmail(email)) {
       res.status(403).json({ ok: false, error: "Akun Administrator Utama tidak dapat dihapus." });
       return;
@@ -6736,7 +7264,7 @@ data: ${JSON.stringify(initialSnapshot)}
     const removedUids = [];
     for (const [k, u] of realtimeUsers.entries()) {
       if (isProtectedMainAdminEmail(u?.email)) continue;
-      if (uid && (k === uid || u.uid === uid) || email && normalizeEmail(u.email) === email) {
+      if (uid && (k === uid || u.uid === uid) || email && normalizeEmail2(u.email) === email) {
         if (!snapshotTarget) snapshotTarget = u;
         realtimeUsers.delete(k);
         removedUids.push(k);
@@ -6744,14 +7272,14 @@ data: ${JSON.stringify(initialSnapshot)}
       }
     }
     if (uid) invalidateAdminVerificationCacheForUid(uid);
-    const tombstoneEmail = email || normalizeEmail(snapshotTarget?.email);
+    const tombstoneEmail = email || normalizeEmail2(snapshotTarget?.email);
     if (tombstoneEmail) {
       cachedSheetUsers.delete(tombstoneEmail);
       deletedAccountTombstones.set(tombstoneEmail, Date.now());
     }
     const removedDeviceIds = [];
     for (const [devId, dev] of realtimeDevices.entries()) {
-      const devEm = normalizeEmail(dev?.userEmail);
+      const devEm = normalizeEmail2(dev?.userEmail);
       if (tombstoneEmail && devEm === tombstoneEmail || uid && dev?.userUid === uid) {
         realtimeDevices.delete(devId);
         removedDeviceIds.push(devId);
@@ -6805,7 +7333,7 @@ data: ${JSON.stringify(initialSnapshot)}
     recentAccessRequests.length = 0;
     if (updatedUsers.length > 0 || !body.autoMigration) {
       const actor = resolveVerifiedActorInfo(verified);
-      const sampleEmails = updatedUsers.slice(0, 5).map((u) => normalizeEmail(u.email)).filter(Boolean).join(", ");
+      const sampleEmails = updatedUsers.slice(0, 5).map((u) => normalizeEmail2(u.email)).filter(Boolean).join(", ");
       recordServerAuditLog({
         category: "aksi_massal",
         actionLabel: body.autoMigration ? "Penyesuaian Akses Massal Sistem" : "Putuskan Semua Akses Pengguna (Massal)",
@@ -6853,12 +7381,12 @@ data: ${JSON.stringify(initialSnapshot)}
       res.status(400).json({ ok: false, error: "Data perangkat tidak valid." });
       return;
     }
-    const devEmail = normalizeEmail(sanitized.userEmail);
+    const devEmail = normalizeEmail2(sanitized.userEmail);
     const devUid = clampField(sanitized.userUid, 128);
     let authUser = devUid ? realtimeUsers.get(devUid) || null : null;
     if (!authUser && devEmail) {
       for (const candidate of realtimeUsers.values()) {
-        if (normalizeEmail(candidate?.email) === devEmail) {
+        if (normalizeEmail2(candidate?.email) === devEmail) {
           authUser = candidate;
           break;
         }
@@ -6918,7 +7446,7 @@ data: ${JSON.stringify(initialSnapshot)}
   });
   app.post("/api/auth/send-verification-code", async (req, res) => {
     try {
-      const email = normalizeEmail(req.body?.email);
+      const email = normalizeEmail2(req.body?.email);
       const namaLengkap = typeof req.body?.namaLengkap === "string" ? req.body.namaLengkap.trim().slice(0, 140) : "";
       const namaSPPG = typeof req.body?.namaSPPG === "string" ? req.body.namaSPPG.trim().slice(0, 140) : "";
       const uid = typeof req.body?.uid === "string" && req.body.uid.trim() ? req.body.uid.trim().slice(0, 128) : `custom_user_${email.replace(/[@.]/g, "_")}`;
@@ -6937,8 +7465,8 @@ data: ${JSON.stringify(initialSnapshot)}
         });
         return;
       }
-      const code = String(crypto3.randomInt(1e5, 1e6));
-      const nonce = crypto3.randomBytes(10).toString("hex");
+      const code = String(crypto4.randomInt(1e5, 1e6));
+      const nonce = crypto4.randomBytes(10).toString("hex");
       const expiresAt = now + OTP_TTL_MS;
       const codeHash = hashOtpCode(email, code, nonce);
       const record = {
@@ -7001,7 +7529,7 @@ data: ${JSON.stringify(initialSnapshot)}
   });
   app.post("/api/auth/verify-code", (req, res) => {
     try {
-      const email = normalizeEmail(req.body?.email);
+      const email = normalizeEmail2(req.body?.email);
       const rawCode = typeof req.body?.code === "string" ? req.body.code.replace(/\D/g, "").trim() : "";
       const verificationToken = typeof req.body?.verificationToken === "string" ? req.body.verificationToken.trim() : "";
       if (!isValidEmail(email)) {
@@ -7058,7 +7586,7 @@ data: ${JSON.stringify(initialSnapshot)}
       const expectedHash = hashOtpCode(email, rawCode, challenge.nonce);
       const expectedBuf = Buffer.from(expectedHash, "hex");
       const actualBuf = Buffer.from(challenge.codeHash, "hex");
-      const isMatch = expectedBuf.length === actualBuf.length && crypto3.timingSafeEqual(expectedBuf, actualBuf);
+      const isMatch = expectedBuf.length === actualBuf.length && crypto4.timingSafeEqual(expectedBuf, actualBuf);
       if (!isMatch) {
         let remaining = OTP_MAX_ATTEMPTS - 1;
         if (memRecord && memRecord.nonce === challenge.nonce) {
@@ -7116,7 +7644,7 @@ data: ${JSON.stringify(initialSnapshot)}
         return;
       }
       const serverSavedAtMs = Date.now();
-      const finalEmail = requestedUid === verified.uid && !verified.isAdmin ? verified.email || existing?.email || "" : normalizeEmail(body.email) || existing?.email || (requestedUid === verified.uid ? verified.email : "");
+      const finalEmail = requestedUid === verified.uid && !verified.isAdmin ? verified.email || existing?.email || "" : normalizeEmail2(body.email) || existing?.email || (requestedUid === verified.uid ? verified.email : "");
       let cleanedWorkspace;
       let partitionSyncRes;
       if (isPartitionedPayload) {
@@ -7304,13 +7832,13 @@ data: ${JSON.stringify(initialSnapshot)}
       let found = userWorkspaceBackups.get(requestedUid) || null;
       if (!found && verified.email && verified.emailVerified && requestedUid === verified.uid) {
         for (const item of userWorkspaceBackups.values()) {
-          if (normalizeEmail(item.email) === verified.email) {
+          if (normalizeEmail2(item.email) === verified.email) {
             found = item;
             break;
           }
         }
       }
-      const targetEmail = requestedUid === verified.uid ? verified.email : found?.email || normalizeEmail(req.query.email);
+      const targetEmail = requestedUid === verified.uid ? verified.email : found?.email || normalizeEmail2(req.query.email);
       void hydrateBackupDbConfigFromFirestore(verified.idToken).catch(() => {
       });
       const neonReady = isNeonConfigured();
@@ -8424,7 +8952,7 @@ data: ${JSON.stringify(initialSnapshot)}
       actionLabel: clampField(body.actionLabel, 140) || "Aktivitas Admin",
       ...actor,
       targetUid: clampField(body.targetUid, 128),
-      targetEmail: normalizeEmail(body.targetEmail) || clampField(body.targetEmail, 160) || "-",
+      targetEmail: normalizeEmail2(body.targetEmail) || clampField(body.targetEmail, 160) || "-",
       targetName: clampField(body.targetName, 160) || "-",
       targetSppg: clampField(body.targetSppg, 160) || "-",
       summary: clampField(body.summary, 420) || "Perubahan tercatat oleh Admin.",
@@ -8463,7 +8991,7 @@ data: ${JSON.stringify(initialSnapshot)}
       res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
       return;
     }
-    const email = normalizeEmail(authUser.email || req.body?.email || "");
+    const email = normalizeEmail2(authUser.email || req.body?.email || "");
     if (!email) {
       res.status(400).json({ ok: false, error: "Email aktif diperlukan." });
       return;
@@ -8526,7 +9054,7 @@ data: ${JSON.stringify(initialSnapshot)}
       });
       return;
     }
-    const targetEmail = normalizeEmail(req.body?.email || "");
+    const targetEmail = normalizeEmail2(req.body?.email || "");
     const targetUserId = clampField(req.body?.userId || "", 128);
     if (targetEmail && isProtectedMainAdminEmail(targetEmail)) {
       res.status(403).json({
@@ -8648,6 +9176,130 @@ data: ${JSON.stringify(initialSnapshot)}
     }
     const result = await loadWorkspaceFromNeon(authUser.uid);
     res.status(result.ok ? 200 : 400).json(result);
+  });
+  app.get("/api/tenant/context", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    const preferredFromCookie = verifyTenantCookieValue(
+      req.cookies?.[TENANT_COOKIE_NAME],
+      authUser.uid
+    );
+    const result = await resolveTenantContextForUser({
+      userId: authUser.uid,
+      email: authUser.email,
+      displayName: typeof req.query.displayName === "string" ? req.query.displayName : "",
+      namaSPPG: typeof req.query.namaSPPG === "string" ? req.query.namaSPPG : "",
+      idSPPG: typeof req.query.idSPPG === "string" ? req.query.idSPPG : "",
+      isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+      preferredTenantId: preferredFromCookie
+    });
+    res.status(result.ok || !result.neonConfigured ? 200 : 500).json(result);
+  });
+  app.post("/api/tenant/select", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const tenantId = typeof req.body?.tenantId === "string" ? req.body.tenantId.trim() : "";
+    const result = await selectActiveTenantForUser({
+      userId: authUser.uid,
+      tenantId
+    });
+    if (result.ok && result.activeTenant) {
+      res.setHeader(
+        "Set-Cookie",
+        `${TENANT_COOKIE_NAME}=${encodeURIComponent(
+          signTenantCookieValue(authUser.uid, result.activeTenant.id)
+        )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+      );
+    }
+    res.status(result.statusCode).json(result);
+  });
+  app.post("/api/tenant/create", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    const name = typeof req.body?.name === "string" ? req.body.name : "";
+    const idSppg = typeof req.body?.idSppg === "string" ? req.body.idSppg : "";
+    const result = await createTenantForUser({
+      userId: authUser.uid,
+      email: authUser.email,
+      name,
+      idSppg,
+      isAdmin: authUser.isAdmin || authUser.isMainAdmin
+    });
+    if (result.ok && result.tenant) {
+      res.setHeader(
+        "Set-Cookie",
+        `${TENANT_COOKIE_NAME}=${encodeURIComponent(
+          signTenantCookieValue(authUser.uid, result.tenant.id)
+        )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=2592000`
+      );
+    }
+    res.status(result.statusCode).json(result);
+  });
+  app.get("/api/v1/records", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    res.setHeader("Cache-Control", "no-store");
+    let tenantId = typeof req.query.tenantId === "string" ? req.query.tenantId.trim() : "";
+    if (!tenantId) {
+      const ctx = await resolveTenantContextForUser({
+        userId: authUser.uid,
+        email: authUser.email,
+        isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+        preferredTenantId: verifyTenantCookieValue(req.cookies?.[TENANT_COOKIE_NAME], authUser.uid)
+      });
+      tenantId = ctx.activeTenant?.id || "";
+    }
+    const result = await listTenantRecordsRls({
+      userId: authUser.uid,
+      tenantId,
+      module: typeof req.query.module === "string" ? req.query.module : void 0,
+      logDate: typeof req.query.logDate === "string" ? req.query.logDate : void 0,
+      limit: Number(req.query.limit) || 50
+    });
+    res.status(result.statusCode).json(result);
+  });
+  app.post("/api/v1/records", async (req, res) => {
+    const authUser = await verifyFirebaseBearerToken(req);
+    if (!authUser) {
+      res.status(401).json({ ok: false, error: "Autentikasi diperlukan." });
+      return;
+    }
+    let tenantId = typeof req.body?.tenantId === "string" ? req.body.tenantId.trim() : "";
+    if (!tenantId) {
+      const ctx = await resolveTenantContextForUser({
+        userId: authUser.uid,
+        email: authUser.email,
+        isAdmin: authUser.isAdmin || authUser.isMainAdmin,
+        preferredTenantId: verifyTenantCookieValue(req.cookies?.[TENANT_COOKIE_NAME], authUser.uid)
+      });
+      tenantId = ctx.activeTenant?.id || "";
+    }
+    const moduleName = typeof req.body?.module === "string" ? req.body.module : "general";
+    const logDate = typeof req.body?.logDate === "string" ? req.body.logDate : null;
+    const idempotencyKey = typeof req.body?.idempotencyKey === "string" ? req.body.idempotencyKey : null;
+    const payload = req.body?.payload && typeof req.body.payload === "object" && !Array.isArray(req.body.payload) ? req.body.payload : {};
+    const result = await upsertTenantRecordRls({
+      userId: authUser.uid,
+      tenantId,
+      module: moduleName,
+      logDate,
+      idempotencyKey,
+      payload
+    });
+    res.status(result.statusCode).json(result);
   });
   app.post("/api/neon/reset-user-data", async (req, res) => {
     const authUser = await verifyFirebaseBearerToken(req);

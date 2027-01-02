@@ -63,6 +63,14 @@ import GlobalScheduleControlBar, {
   GlobalScheduleTriggerButton,
 } from "./components/GlobalScheduleControlBar";
 import ActiveAccountBadge from "./components/ActiveAccountBadge";
+import TenantSwitcher from "./components/TenantSwitcher";
+import {
+  createTenantOnServer,
+  fetchTenantContext,
+  flushOfflineOperationalQueue,
+  selectTenantOnServer,
+  type TenantInfo,
+} from "./lib/tenantClient";
 
 const CHUNK_RELOAD_GUARD_KEY = "sisper_chunk_reload_at";
 const isDynamicImportFailure = (err: unknown): boolean => {
@@ -1193,6 +1201,11 @@ export default function App() {
   );
   userUidRef.current = user?.uid;
   isDemoUserRef.current = isDemoUser;
+
+  // Authoritative tenant state is kept strictly in memory and resolved from the server (/api/tenant/context)
+  const [activeTenant, setActiveTenant] = useState<TenantInfo | null>(null);
+  const [tenantList, setTenantList] = useState<TenantInfo[]>([]);
+  const [isTenantLoading, setIsTenantLoading] = useState<boolean>(false);
   markCloudCommitPendingRef.current = markCloudCommitPending;
 
   // Strict admin guarantee: ONLY syukriyusuf00@gmail.com gets Panel Admin visibility & access
@@ -5432,6 +5445,22 @@ export default function App() {
         ? "Data lokal Anda telah dikirim ke Cloud & Neon agar sama di semua perangkat."
         : "Semua lembar kerja sudah sama & tersinkronisasi dengan Cloud & Neon.";
 
+      // Refresh authoritative tenant list & flush any pending offline operational mutations
+      void (async () => {
+        const tok = await getActiveFirebaseIdToken(false).catch(() => null);
+        if (!tok) return;
+        const ctx = await fetchTenantContext(tok, {
+          namaSPPG: profileRef.current?.namaLembaga || "",
+          idSPPG: profileRef.current?.idSPPG || "",
+          displayName: userProfile?.namaLengkap || "",
+        });
+        if (ctx.ok) {
+          setActiveTenant(ctx.activeTenant);
+          setTenantList(ctx.tenants);
+        }
+        await flushOfflineOperationalQueue(tok);
+      })();
+
       setAutoArchiveToast(toastMsg);
       setTimeout(() => {
         setAutoArchiveToast((cur) => (cur === toastMsg ? null : cur));
@@ -5442,11 +5471,112 @@ export default function App() {
   }, [
     canAutoSyncCloud,
     user?.uid,
+    userProfile?.namaLengkap,
     isManualSyncing,
     buildCurrentWorkspaceSnapshot,
     flushPendingWorkspaceWrites,
     pullRemoteStateKeys,
   ]);
+
+  useEffect(() => {
+    if (!isCloudActive || !user?.uid || isDemoUser) {
+      setActiveTenant(null);
+      setTenantList([]);
+      setIsTenantLoading(false);
+      return;
+    }
+    let cancelled = false;
+    const syncTenantContext = async () => {
+      setIsTenantLoading(true);
+      try {
+        const token = await getActiveFirebaseIdToken(false).catch(() => null);
+        if (!token || cancelled) return;
+        const ctx = await fetchTenantContext(token, {
+          namaSPPG: profileRef.current?.namaLembaga || "",
+          idSPPG: profileRef.current?.idSPPG || "",
+          displayName: userProfile?.namaLengkap || "",
+        });
+        if (cancelled) return;
+        if (ctx.ok) {
+          setActiveTenant(ctx.activeTenant);
+          setTenantList(ctx.tenants);
+        }
+        const flushed = await flushOfflineOperationalQueue(token);
+        if (!cancelled && flushed.flushed > 0) {
+          showGlobalToast(
+            `${flushed.flushed} catatan lapangan offline berhasil disinkronkan ke Neon.`,
+            "success",
+            3600
+          );
+        }
+      } finally {
+        if (!cancelled) setIsTenantLoading(false);
+      }
+    };
+    void syncTenantContext();
+
+    const handleReconnect = () => {
+      void (async () => {
+        const token = await getActiveFirebaseIdToken(false).catch(() => null);
+        if (!token || cancelled) return;
+        const flushed = await flushOfflineOperationalQueue(token);
+        if (!cancelled && flushed.flushed > 0) {
+          showGlobalToast(
+            `${flushed.flushed} catatan lapangan offline berhasil disinkronkan ke Neon.`,
+            "success",
+            3600
+          );
+        }
+      })();
+    };
+    window.addEventListener("online", handleReconnect);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("online", handleReconnect);
+    };
+  }, [isCloudActive, user?.uid, isDemoUser, userProfile?.namaLengkap, showGlobalToast]);
+
+  const handleSelectTenant = React.useCallback(
+    async (tenantId: string) => {
+      const token = await getActiveFirebaseIdToken(false).catch(() => null);
+      if (!token) {
+        showGlobalToast("Sesi login belum siap. Silakan coba lagi.", "error", 3500);
+        return;
+      }
+      const res = await selectTenantOnServer(token, tenantId);
+      if (!res.ok || !res.activeTenant) {
+        showGlobalToast(res.error || "Gagal berpindah unit SPPG.", "error", 3800);
+        return;
+      }
+      setActiveTenant(res.activeTenant);
+      showGlobalToast(`Unit aktif beralih ke ${res.activeTenant.name}.`, "success", 3200);
+      await pullRemoteStateKeysRef.current?.([], {
+        forceAllPartitions: true,
+        silent: true,
+      });
+    },
+    [showGlobalToast]
+  );
+
+  const handleCreateTenant = React.useCallback(
+    async (name: string, idSppg?: string): Promise<{ ok: boolean; error?: string }> => {
+      const token = await getActiveFirebaseIdToken(false).catch(() => null);
+      if (!token) {
+        return { ok: false, error: "Sesi login belum siap." };
+      }
+      const res = await createTenantOnServer(token, { name, idSppg });
+      if (!res.ok || !res.tenant) {
+        return { ok: false, error: res.error || "Gagal membuat unit SPPG baru." };
+      }
+      setActiveTenant(res.tenant);
+      setTenantList((prev) =>
+        prev.some((t) => t.id === res.tenant!.id) ? prev : [...prev, res.tenant!]
+      );
+      showGlobalToast(`Unit SPPG "${res.tenant.name}" berhasil ditambahkan.`, "success", 3500);
+      return { ok: true };
+    },
+    [showGlobalToast]
+  );
 
   const handleSafeSignOut = React.useCallback(async () => {
     try {
@@ -9604,18 +9734,28 @@ export default function App() {
                 </div>
               </div>
             ) : isCloudActive ? (
-              <ActiveAccountBadge
-                user={user}
-                userProfile={userProfile}
-                sppgName={profile.namaLembaga}
-                isAdminUser={isAdminUser}
-                isSyncing={isManualSyncing}
-                isLoading={isCloudLoading}
-                onSyncNow={handleManualSyncNow}
-                onSignOut={handleSafeSignOut}
-                onOpenProfile={() => handleSelectNavTab("profil")}
-                variant="header"
-              />
+              <div className="flex items-center gap-2">
+                <TenantSwitcher
+                  activeTenant={activeTenant}
+                  tenants={tenantList}
+                  loading={isTenantLoading}
+                  onSelectTenant={handleSelectTenant}
+                  onCreateTenant={handleCreateTenant}
+                  variant="header"
+                />
+                <ActiveAccountBadge
+                  user={user}
+                  userProfile={userProfile}
+                  sppgName={profile.namaLembaga}
+                  isAdminUser={isAdminUser}
+                  isSyncing={isManualSyncing}
+                  isLoading={isCloudLoading}
+                  onSyncNow={handleManualSyncNow}
+                  onSignOut={handleSafeSignOut}
+                  onOpenProfile={() => handleSelectNavTab("profil")}
+                  variant="header"
+                />
+              </div>
             ) : (
               <div className="flex flex-col items-end relative select-none">
                 <span className="text-[9px] text-slate-400 font-extrabold tracking-wider uppercase leading-none mb-1">
@@ -11763,17 +11903,27 @@ export default function App() {
                   </button>
                 </>
               ) : isCloudActive ? (
-                <ActiveAccountBadge
-                  user={user}
-                  userProfile={userProfile}
-                  sppgName={profile.namaLembaga}
-                  isAdminUser={isAdminUser}
-                  isSyncing={isManualSyncing}
-                  isLoading={isCloudLoading}
-                  onSyncNow={handleManualSyncNow}
-                  onSignOut={handleSafeSignOut}
-                  variant="mobile"
-                />
+                <div className="w-full space-y-2">
+                  <TenantSwitcher
+                    activeTenant={activeTenant}
+                    tenants={tenantList}
+                    loading={isTenantLoading}
+                    onSelectTenant={handleSelectTenant}
+                    onCreateTenant={handleCreateTenant}
+                    variant="mobile"
+                  />
+                  <ActiveAccountBadge
+                    user={user}
+                    userProfile={userProfile}
+                    sppgName={profile.namaLembaga}
+                    isAdminUser={isAdminUser}
+                    isSyncing={isManualSyncing}
+                    isLoading={isCloudLoading}
+                    onSyncNow={handleManualSyncNow}
+                    onSignOut={handleSafeSignOut}
+                    variant="mobile"
+                  />
+                </div>
               ) : (
                 <>
                   <div className="min-w-0">
